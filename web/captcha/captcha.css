@@ -1,0 +1,111 @@
+/* v_voucher 风控验证码窗口，配色约定同其他独立窗口：主题由主进程 nativeTheme 驱动 */
+:root {
+    color-scheme: light dark;
+
+    --bg: light-dark(#f6f7fb, #141414);
+    --panel: light-dark(#ffffff, #1f1f1f);
+    --text: light-dark(#333333, #e8e8e8);
+    --muted: light-dark(#888888, #a0a0a0);
+    --stroke: light-dark(rgba(0, 0, 0, 0.08), rgba(255, 255, 255, 0.12));
+    --topbar-bg: light-dark(rgba(255, 255, 255, 0.85), rgba(31, 31, 31, 0.85));
+    --accent: light-dark(#23ade5, #1e8fbf);
+    --danger: light-dark(#c0392b, #ff8585);
+}
+
+* {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+}
+
+html,
+body {
+    height: 100%;
+}
+
+body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+
+.topbar {
+    height: 40px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    padding: 0 148px 0 16px;
+    background: var(--topbar-bg);
+    border-bottom: 1px solid var(--stroke);
+    -webkit-app-region: drag;
+    user-select: none;
+}
+
+html[data-platform="darwin"] .topbar {
+    padding-left: 80px;
+    padding-right: 16px;
+}
+
+html[data-platform="linux"] .topbar {
+    padding-right: 16px;
+}
+
+.topbar-title {
+    font-size: 14px;
+    font-weight: 600;
+}
+
+.content {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 20px;
+    padding: 28px 24px;
+}
+
+.desc {
+    font-size: 13px;
+    line-height: 1.6;
+    color: var(--muted);
+    text-align: center;
+}
+
+.captcha {
+    width: 300px;
+    min-height: 44px;
+}
+
+.status {
+    font-size: 13px;
+    color: var(--muted);
+    text-align: center;
+}
+
+.status.error {
+    color: var(--danger);
+}
+
+.cancel-btn {
+    margin-top: auto;
+    padding: 8px 24px;
+    font-size: 13px;
+    color: var(--text);
+    background: var(--panel);
+    border: 1px solid var(--stroke);
+    border-radius: 8px;
+    cursor: pointer;
+}
+
+.cancel-btn:hover:not(:disabled) {
+    border-color: var(--accent);
+    color: var(--accent);
+}
+
+.cancel-btn:disabled {
+    cursor: default;
+    opacity: 0.5;
+}

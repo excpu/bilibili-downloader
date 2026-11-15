@@ -3,6 +3,7 @@ const path = require('path');
 
 const Auth = require('../modules/auth');
 const { encWbi, getWbiKeys } = require('../modules/wbi');
+const { requestWithVVoucher, withGaiaVtoken, withGaiaCookie } = require('../modules/gaia_vgate');
 const { sanitizePath } = require('../modules/sanitize_path'); // 引入路径安全函数
 const { applyCdnHost: applyDownloadCdnHost } = require('../modules/cdn_source');
 const { downloadFileWithGot } = require('../modules/stream_download');
@@ -522,29 +523,32 @@ module.exports = function registerDownloadIpc(mainWindow) {
                 fourk: 1,
                 gaia_source: 'view-card'
             };
-            const wbiQuery = encWbi(params, wbiKeys.img_key, wbiKeys.sub_key);
-            const url = `https://api.bilibili.com/x/player/wbi/playurl?${wbiQuery}`;
             const credentialCookie = auth.getConstructedCookie();
 
-            const response = await fetch(url, {
-                signal,
-                headers: {
-                    'Referer': `https://www.bilibili.com/video/${bvid}/`,
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0',
-                    'Accept': 'application/json',
-                    "Connection": "keep-alive",
-                    'Accept-Language': 'zh-CN,zh;q=0.8,zh-TW;q=0.7,zh-HK;q=0.5,en-US;q=0.3,en;q=0.2',
-                    'Cache-Control': 'no-cache',
-                    'Origin': 'https://www.bilibili.com',
-                    'Cookie': credentialCookie
-                }
-            });
+            // 下载暂停/取消时 signal 会同时中止请求与等待中的验证码
+            const response = await requestWithVVoucher(async (gaiaVtoken) => {
+                const wbiQuery = encWbi(withGaiaVtoken(params, gaiaVtoken), wbiKeys.img_key, wbiKeys.sub_key);
+                const res = await fetch(`https://api.bilibili.com/x/player/wbi/playurl?${wbiQuery}`, {
+                    signal,
+                    headers: {
+                        'Referer': `https://www.bilibili.com/video/${bvid}/`,
+                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0',
+                        'Accept': 'application/json',
+                        "Connection": "keep-alive",
+                        'Accept-Language': 'zh-CN,zh;q=0.8,zh-TW;q=0.7,zh-HK;q=0.5,en-US;q=0.3,en;q=0.2',
+                        'Cache-Control': 'no-cache',
+                        'Origin': 'https://www.bilibili.com',
+                        'Cookie': withGaiaCookie(credentialCookie, gaiaVtoken)
+                    }
+                });
+                return { ok: res.ok, headers: res.headers, body: res.ok ? await res.json() : null };
+            }, { signal });
 
             if (!response.ok) {
                 return { success: false, message: '网络请求失败' };
             }
 
-            const json = await response.json();
+            const json = response.body;
 
             if (json.code !== 0) {
                 return { success: false, message: json.message || '获取视频流信息失败' };

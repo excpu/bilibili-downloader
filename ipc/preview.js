@@ -8,6 +8,7 @@ const { PassThrough } = require('stream');
 
 const Auth = require('../modules/auth');
 const { encWbi, getWbiKeys } = require('../modules/wbi');
+const { requestWithVVoucher, withGaiaVtoken, withGaiaCookie } = require('../modules/gaia_vgate');
 const { applyCdnHost } = require('../modules/cdn_source');
 const Setting = require('../modules/config_setting');
 
@@ -452,21 +453,23 @@ async function fetchPreviewDashStreams(bvid, cid) {
         web_location: 1315873,
         gaia_source: 'view-card',
     };
-    const wbiQuery = encWbi(params, wbiKeys.img_key, wbiKeys.sub_key);
-    const url = `https://api.bilibili.com/x/player/wbi/playurl?${wbiQuery}`;
-    const response = await got(url, {
-        headers: {
-            ...COMMON_HEADERS,
-            'Referer': `https://www.bilibili.com/video/${bvid}/`,
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.1',
-            'Accept': 'application/json',
-            'Accept-Language': 'zh-CN,zh;q=0.8,zh-TW;q=0.7,zh-HK;q=0.5,en-US;q=0.3,en;q=0.2',
-            'Cache-Control': 'no-cache',
-            'Origin': 'https://www.bilibili.com',
-            'Cookie': auth.getConstructedCookie(),
-        },
-        responseType: 'json',
-        http2: true,
+    const cookie = auth.getConstructedCookie();
+    const response = await requestWithVVoucher((gaiaVtoken) => {
+        const wbiQuery = encWbi(withGaiaVtoken(params, gaiaVtoken), wbiKeys.img_key, wbiKeys.sub_key);
+        return got(`https://api.bilibili.com/x/player/wbi/playurl?${wbiQuery}`, {
+            headers: {
+                ...COMMON_HEADERS,
+                'Referer': `https://www.bilibili.com/video/${bvid}/`,
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.1',
+                'Accept': 'application/json',
+                'Accept-Language': 'zh-CN,zh;q=0.8,zh-TW;q=0.7,zh-HK;q=0.5,en-US;q=0.3,en;q=0.2',
+                'Cache-Control': 'no-cache',
+                'Origin': 'https://www.bilibili.com',
+                'Cookie': withGaiaCookie(cookie, gaiaVtoken),
+            },
+            responseType: 'json',
+            http2: true,
+        });
     });
 
     const json = response.body;

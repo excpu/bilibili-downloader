@@ -3,6 +3,7 @@ const { ipcMain } = require('electron');
 const got = require('got');
 const Auth = require('../modules/auth');
 const { encWbi, getWbiKeys } = require('../modules/wbi');
+const { requestWithVVoucher, withGaiaVtoken, withGaiaUrl, withGaiaCookie } = require('../modules/gaia_vgate');
 
 const auth = new Auth();
 
@@ -15,17 +16,20 @@ const API_HEADERS = {
     'Origin': 'https://www.bilibili.com',
 };
 
+// url 为字符串时直接追加 gaia_vtoken；WBI 接口需传入 (gaiaVtoken) => url，以便带上该参数重新签名
 async function libraryGet(url) {
     await auth.ensureBuvidCredentials();
-    const response = await got(url, {
+    const cookie = auth.getConstructedCookie(); // 登录验证（SESSDATA 等）
+    const buildUrl = typeof url === 'function' ? url : (gaiaVtoken) => withGaiaUrl(url, gaiaVtoken);
+    const response = await requestWithVVoucher((gaiaVtoken) => got(buildUrl(gaiaVtoken), {
         method: 'GET',
         headers: {
             ...API_HEADERS,
-            'Cookie': auth.getConstructedCookie() // 登录验证（SESSDATA 等）
+            'Cookie': withGaiaCookie(cookie, gaiaVtoken)
         },
         responseType: 'json',
         http2: true
-    });
+    }));
     return response.body;
 }
 
@@ -38,8 +42,10 @@ async function fetchSeasonArchives(seasonId, mid, pageNum = 1, pageSize = 20) {
         page_num: String(pageNum),
         page_size: String(pageSize)
     };
-    const wbiQuery = encWbi(params, wbiKeys.img_key, wbiKeys.sub_key);
-    const json = await libraryGet(`https://api.bilibili.com/x/polymer/web-space/seasons_archives_list?${wbiQuery}`);
+    const json = await libraryGet((gaiaVtoken) => {
+        const wbiQuery = encWbi(withGaiaVtoken(params, gaiaVtoken), wbiKeys.img_key, wbiKeys.sub_key);
+        return `https://api.bilibili.com/x/polymer/web-space/seasons_archives_list?${wbiQuery}`;
+    });
     if (json.code !== 0) {
         return { success: false, code: json.code, message: json.message || '获取合集内容失败' };
     }

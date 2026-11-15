@@ -3,6 +3,7 @@ const { ipcMain } = require('electron');
 const Auth = require('../modules/auth');
 
 const { encWbi, getWbiKeys } = require('../modules/wbi');
+const { requestWithVVoucher, withGaiaVtoken, withGaiaCookie } = require('../modules/gaia_vgate');
 
 const got = require('got');
 
@@ -182,18 +183,20 @@ module.exports = function registerInformationIpc(mainWindow) {
                 bvid: bvid,
                 web_location: 1315873,
             };
-            const wbiQuery = encWbi(params, wbiKeys.img_key, wbiKeys.sub_key);
-            const url = `https://api.bilibili.com/x/web-interface/wbi/view?${wbiQuery}`;
             const credentialCookie = auth.getConstructedCookie(); // 获取构造好的 Cookie，包含 buvid3 / buvid4 / b_nut 来减少风控的可能性
-            const response = await got(url, {
-                headers: {
-                    'Referer': 'https://www.bilibili.com/',
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0',
-                    'Accept': 'application/json',
-                    'Cookie': credentialCookie // 登录验证
-                },
-                responseType: 'json',
-                http2: true
+            // 触发风控时完成验证码后带 gaia_vtoken 重试，WBI 签名需包含该参数
+            const response = await requestWithVVoucher((gaiaVtoken) => {
+                const wbiQuery = encWbi(withGaiaVtoken(params, gaiaVtoken), wbiKeys.img_key, wbiKeys.sub_key);
+                return got(`https://api.bilibili.com/x/web-interface/wbi/view?${wbiQuery}`, {
+                    headers: {
+                        'Referer': 'https://www.bilibili.com/',
+                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0',
+                        'Accept': 'application/json',
+                        'Cookie': withGaiaCookie(credentialCookie, gaiaVtoken) // 登录验证
+                    },
+                    responseType: 'json',
+                    http2: true
+                });
             });
             const json = response.body;
             if (json.code === 0) {
@@ -221,21 +224,22 @@ module.exports = function registerInformationIpc(mainWindow) {
                 web_location: 1315873,
                 gaia_source: 'view-card'
             };
-            const wbiQuery = encWbi(params, wbiKeys.img_key, wbiKeys.sub_key);
-            const url = `https://api.bilibili.com/x/player/wbi/playurl?${wbiQuery}`;
             const credentialCookie = auth.getConstructedCookie(); // 获取构造好的 Cookie，包含 buvid3 / buvid4 / b_nut 来减少风控的可能性
-            const response = await got(url, {
-                headers: {
-                    'Referer': `https://www.bilibili.com/video/${bvid}/`,
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.1',
-                    'Accept': 'application/json',
-                    'Accept-Language': 'zh-CN,zh;q=0.8,zh-TW;q=0.7,zh-HK;q=0.5,en-US;q=0.3,en;q=0.2',
-                    'Cache-Control': 'no-cache',
-                    'Origin': 'https://www.bilibili.com',
-                    'Cookie': credentialCookie // 登录验证
-                },
-                responseType: 'json',
-                http2: true
+            const response = await requestWithVVoucher((gaiaVtoken) => {
+                const wbiQuery = encWbi(withGaiaVtoken(params, gaiaVtoken), wbiKeys.img_key, wbiKeys.sub_key);
+                return got(`https://api.bilibili.com/x/player/wbi/playurl?${wbiQuery}`, {
+                    headers: {
+                        'Referer': `https://www.bilibili.com/video/${bvid}/`,
+                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.1',
+                        'Accept': 'application/json',
+                        'Accept-Language': 'zh-CN,zh;q=0.8,zh-TW;q=0.7,zh-HK;q=0.5,en-US;q=0.3,en;q=0.2',
+                        'Cache-Control': 'no-cache',
+                        'Origin': 'https://www.bilibili.com',
+                        'Cookie': withGaiaCookie(credentialCookie, gaiaVtoken) // 登录验证
+                    },
+                    responseType: 'json',
+                    http2: true
+                });
             });
             const json = response.body;
             if (json.code === 0) {
@@ -272,18 +276,18 @@ module.exports = function registerInformationIpc(mainWindow) {
                     page_num: String(pageNum),
                     page_size: String(pageSize)
                 };
-                const wbiQuery = encWbi(params, wbiKeys.img_key, wbiKeys.sub_key);
-                const url = `https://api.bilibili.com/x/polymer/web-space/seasons_archives_list?${wbiQuery}`;
-
-                const response = await got(url, {
-                    headers: {
-                        'Referer': `https://www.bilibili.com/`,
-                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0',
-                        'Accept': 'application/json',
-                        'Cookie': credentialCookie // 登录验证
-                    },
-                    responseType: 'json',
-                    http2: true
+                const response = await requestWithVVoucher((gaiaVtoken) => {
+                    const wbiQuery = encWbi(withGaiaVtoken(params, gaiaVtoken), wbiKeys.img_key, wbiKeys.sub_key);
+                    return got(`https://api.bilibili.com/x/polymer/web-space/seasons_archives_list?${wbiQuery}`, {
+                        headers: {
+                            'Referer': `https://www.bilibili.com/`,
+                            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0',
+                            'Accept': 'application/json',
+                            'Cookie': withGaiaCookie(credentialCookie, gaiaVtoken) // 登录验证
+                        },
+                        responseType: 'json',
+                        http2: true
+                    });
                 });
 
                 const json = response.body;
@@ -411,20 +415,22 @@ module.exports = function registerInformationIpc(mainWindow) {
                 cid: cid,
                 web_location: 1315873,
             };
-            const wbiQuery = encWbi(params, wbiKeys.img_key, wbiKeys.sub_key);
             const credentialCookie = auth.getConstructedCookie();
-            const response = await got.get(`${url}?${wbiQuery}`, {
-                headers: {
-                    'Referer': `https://www.bilibili.com/video/${bvid}/`,
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.1',
-                    'Accept': 'application/json',
-                    'Accept-Language': 'zh-CN,zh;q=0.8,zh-TW;q=0.7,zh-HK;q=0.5,en-US;q=0.3,en;q=0.2',
-                    'Cache-Control': 'no-cache',
-                    'Origin': 'https://www.bilibili.com',
-                    'Cookie': credentialCookie // 登录验证
-                },
-                responseType: 'json',
-                http2: true
+            const response = await requestWithVVoucher((gaiaVtoken) => {
+                const wbiQuery = encWbi(withGaiaVtoken(params, gaiaVtoken), wbiKeys.img_key, wbiKeys.sub_key);
+                return got.get(`${url}?${wbiQuery}`, {
+                    headers: {
+                        'Referer': `https://www.bilibili.com/video/${bvid}/`,
+                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.1',
+                        'Accept': 'application/json',
+                        'Accept-Language': 'zh-CN,zh;q=0.8,zh-TW;q=0.7,zh-HK;q=0.5,en-US;q=0.3,en;q=0.2',
+                        'Cache-Control': 'no-cache',
+                        'Origin': 'https://www.bilibili.com',
+                        'Cookie': withGaiaCookie(credentialCookie, gaiaVtoken) // 登录验证
+                    },
+                    responseType: 'json',
+                    http2: true
+                });
             });
             const data = response.body || {};
             if (data.code !== 0) {

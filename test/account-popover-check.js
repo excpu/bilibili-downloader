@@ -253,6 +253,7 @@ test('statistics IPC requests documented endpoints and reports partial failures'
         if (name === 'electron') return { ipcMain: { handle: (channel, handler) => { handlers[channel] = handler; } } };
         if (name === '../modules/auth') return Auth;
         if (name === '../modules/wbi') return {};
+        if (name === '../modules/gaia_vgate') return {};
         if (name === 'got') return async (url, options) => {
             requests.push({ url, options });
             if (url.includes('/x/relation/stat')) {

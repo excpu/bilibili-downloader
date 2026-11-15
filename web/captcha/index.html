@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' https://*.geetest.com; style-src 'self' 'unsafe-inline' https://*.geetest.com; img-src 'self' data: https://*.geetest.com; font-src https://*.geetest.com; connect-src https://*.geetest.com">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>安全验证</title>
+    <link rel="stylesheet" href="captcha.css">
+</head>
+<body>
+    <header class="topbar">
+        <span class="topbar-title">安全验证</span>
+    </header>
+    <main class="content">
+        <p class="desc">B站检测到请求异常（风控校验失败），完成验证后将自动重试刚才的操作。</p>
+        <div id="captcha" class="captcha"></div>
+        <p id="status" class="status">正在加载验证码…</p>
+        <button id="cancelBtn" class="cancel-btn" type="button">取消验证</button>
+    </main>
+    <script src="captcha.js"></script>
+</body>
+</html>

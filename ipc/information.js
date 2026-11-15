@@ -23,6 +23,11 @@ module.exports = function registerInformationIpc(mainWindow) {
     // 获取用户信息
     ipcMain.handle('getUserInfo', async () => {
         if (auth.loadLoginStatus()) {
+            try {
+                await auth.ensureLoginCookie();
+            } catch (error) {
+                console.error('Cookie 自动刷新失败:', error.message);
+            }
             await auth.ensureBuvidCredentials();
             await auth.updateTicket(); // 尝试更新票据
             const url = `https://api.bilibili.com/x/web-interface/nav`;
@@ -146,21 +151,15 @@ module.exports = function registerInformationIpc(mainWindow) {
             if (json.data.code === 0) {
                 // 登录成功，保存登录信息
                 // got 的 response.headers['set-cookie'] 已经是数组
-                const setCookieHeaders = response.headers['set-cookie'] || [];
-                // 解析 cookies
-                let cookieData = {};
-                setCookieHeaders.forEach(cookie => {
-                    let match = cookie.match(/([^=]+)=([^;]+)/);
-                    if (match) {
-                        cookieData[match[1]] = match[2];
-                    }
-                });
+                const cookieData = Auth.parseSetCookies(response.headers['set-cookie']);
                 // 提取 SESSDATA 和 bili_jct
                 const sessdata = cookieData['SESSDATA'] || '';
                 const biliJct = cookieData['bili_jct'] || '';
                 const DedeUserID = cookieData['DedeUserID'] || '';
                 const DedeUserID__ckMd5 = cookieData['DedeUserID__ckMd5'] || '';
-                auth.updateLoginInfo(sessdata, biliJct, DedeUserID, DedeUserID__ckMd5);
+                const refreshToken = json.data.refresh_token || '';
+                if (!refreshToken) console.warn('登录响应未提供 refresh_token，Cookie 无法自动刷新');
+                auth.updateLoginInfo(sessdata, biliJct, DedeUserID, DedeUserID__ckMd5, refreshToken);
                 await auth.ensureBuvidCredentials(true);
                 await auth.updateTicket().catch(() => { }); // 更新票据
                 return { success: true };

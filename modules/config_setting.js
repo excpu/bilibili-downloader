@@ -97,15 +97,30 @@ class Setting {
             }
         } catch (error) {
             console.error('加载设置失败:', error);
+            throw error;
         }
     }
 
     save(data) {
+        const tempPath = `${this.settingFilePath}.tmp`;
         try {
             const jsonData = JSON.stringify(data, null, 4);
-            fs.writeFileSync(this.settingFilePath, jsonData, 'utf-8');
+            const fd = fs.openSync(tempPath, 'w', 0o600);
+            try {
+                fs.writeFileSync(fd, jsonData, 'utf-8');
+                fs.fsyncSync(fd);
+            } finally {
+                fs.closeSync(fd);
+            }
+            fs.renameSync(tempPath, this.settingFilePath);
         } catch (error) {
             console.error('保存设置失败:', error);
+            try {
+                fs.rmSync(tempPath, { force: true });
+            } catch (cleanupError) {
+                console.error('清理设置临时文件失败:', cleanupError);
+            }
+            throw error;
         }
     }
 

@@ -47,9 +47,6 @@ jobs:
       - name: Install deps
         run: npm ci
 
-      - name: Build renderer
-        run: npm run build --if-present
-
       - name: Build on Windows
         if: matrix.build_target == 'win'
         run: npx electron-builder --win

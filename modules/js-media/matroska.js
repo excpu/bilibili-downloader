@@ -3,7 +3,7 @@
 // 输入是 mp4box 解出的音视频 Sample，以及可选的字幕（SRT / ASS），输出 .mkv 字节流。
 const fs = require('fs');
 const path = require('path');
-const { createFileWriter } = require('./stream-writer');
+const { createFileWriter, createProgressThrottle } = require('./stream-writer');
 // 输入统一为 track-source.js 定义的 TrackSource 契约，不直接依赖解封装实现
 const { sampleBytes, stsdBoxPayload, toBuffer, audioTrackParams } = require('./track-source');
 
@@ -76,8 +76,8 @@ const ID = {
 
 const TRACK_TYPE = { VIDEO: 1, AUDIO: 2, SUBTITLE: 17 };
 
-/** EBML 元素 ID 的原始字节 */
-function idBytes(id) {
+/** EBML 元素 ID 的原始字节。ID 集合固定，预生成后按帧写盘时不再重复分配小 Buffer */
+function computeIdBytes(id) {
     const bytes = [];
     let v = id;
     while (v > 0) {
@@ -87,10 +87,35 @@ function idBytes(id) {
     return Buffer.from(bytes);
 }
 
+const ID_BYTES = new Map();
+const ID_LENGTHS = new Map();
+for (const value of Object.values(ID)) {
+    if (ID_BYTES.has(value)) continue;
+    const buf = computeIdBytes(value);
+    ID_BYTES.set(value, buf);
+    ID_LENGTHS.set(value, buf.length);
+}
+
+function idBytes(id) {
+    return ID_BYTES.get(id) || computeIdBytes(id);
+}
+
+// 2^(7*len)-1（len=1..7）：长度预算会用每帧调用多次，查表代替 Math.pow 循环
+const VINT_MAX = [
+    0x7f, 0x3fff, 0x1fffff, 0x0fffffff,
+    0x7ffffffff, 0x3ffffffffff, 0x1ffffffffffff,
+];
+
+function vintLength(n) {
+    for (let len = 1; len <= 7; len++) {
+        if (n < VINT_MAX[len - 1]) return len;
+    }
+    return 8;
+}
+
 /** EBML 变长整数（用于尺寸和轨道号），按最小长度编码 */
 function ebmlVint(n) {
-    let len = 1;
-    while (len < 8 && n >= Math.pow(2, 7 * len) - 1) len++;
+    const len = vintLength(n);
     const buf = Buffer.alloc(len);
     let v = n;
     for (let i = len - 1; i >= 0; i--) {
@@ -154,14 +179,9 @@ function elHeader(id, payloadLength) {
 
 // --- 长度预算：流式写盘前需要先知道每个元素的字节数 ---
 
-function vintLength(n) {
-    let len = 1;
-    while (len < 8 && n >= Math.pow(2, 7 * len) - 1) len++;
-    return len;
-}
-
 function idLength(id) {
-    return idBytes(id).length;
+    const len = ID_LENGTHS.get(id);
+    return len === undefined ? idBytes(id).length : len;
 }
 
 function uintLength(n) {
@@ -219,12 +239,35 @@ const SRT_TIME_RE =
     /^\s*(\d+):(\d{1,2}):(\d{1,2})[,.](\d{1,3})\s*-->\s*(\d+):(\d{1,2}):(\d{1,2})[,.](\d{1,3})/;
 
 /**
+ * 去掉 BOM 并把 CRLF / CR 统一成 LF。
+ * 原来无条件做两次 replace，对几十万行字幕会整串复制两遍；
+ * 没有 BOM / CR 时直接复用原字符串，省掉这两次全量拷贝。
+ */
+function normalizeSubtitleText(input) {
+    let text = input.charCodeAt(0) === 0xfeff ? input.slice(1) : input;
+    if (text.indexOf('\r') !== -1) text = text.replace(/\r\n?/g, '\n');
+    return text;
+}
+
+// "dialogue" 的小写 charCode：逐行前缀比较，不产生 slice()/toLowerCase() 的临时字符串
+const DIALOGUE_LOWER = [100, 105, 97, 108, 111, 103, 117, 101];
+function isDialogueLine(line) {
+    if (line.length < 9) return false;
+    for (let k = 0; k < 8; k++) {
+        let c = line.charCodeAt(k);
+        if (c >= 65 && c <= 90) c += 32;
+        if (c !== DIALOGUE_LOWER[k]) return false;
+    }
+    return true;
+}
+
+/**
  * 解析 SRT，原样保留文本（不做任何标记转换）
  * @param {string} input
  * @returns {Array<{ startMs: number, endMs: number, data: Buffer }>}
  */
 function parseSrt(input) {
-    const lines = input.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').split('\n');
+    const lines = normalizeSubtitleText(input).split('\n');
     const out = [];
     let i = 0;
     while (i < lines.length) {
@@ -237,8 +280,14 @@ function parseSrt(input) {
         const endMs = timeToMs(m[5], m[6], m[7], m[8]);
         i++;
         const text = [];
-        while (i < lines.length && lines[i].trim() !== '' && !SRT_TIME_RE.test(lines[i])) {
-            text.push(lines[i]);
+        // 内联首字符预筛：时间轴行必然以数字或空白开头，正文行直接跳过正则；
+        // 以数字/空白开头的行仍由正则判定，语义与原实现完全一致
+        while (i < lines.length) {
+            const line = lines[i];
+            if (line.trim() === '') break;
+            const c = line.charCodeAt(0);
+            if (((c >= 48 && c <= 57) || c === 32 || c === 9) && SRT_TIME_RE.test(line)) break;
+            text.push(line);
             i++;
         }
         if (text.length > 0) {
@@ -249,16 +298,82 @@ function parseSrt(input) {
     return out;
 }
 
-function assTimeToMs(value) {
-    const m = /^\s*(\d+):(\d{1,2}):(\d{1,2})[.:](\d{1,3})\s*$/.exec(value || '');
+const ASS_TIME_RE = /^\s*(\d+):(\d{1,2}):(\d{1,2})[.:](\d{1,3})\s*$/;
+
+/**
+ * ASS 时间戳 -> 毫秒。
+ *
+ * 弹幕式 ASS 有几十万条 Dialogue、每条要解析起止两个时间戳，逐行正则 exec
+ * 是这里最大的热点。常规格式走手写数字解析（无正则、无捕获组分配）；
+ * 任何不符合快速路径的边缘格式（含特殊空白字符）回退到原正则，语义完全一致。
+ */
+function assTimeToMsByRegex(s) {
+    const m = ASS_TIME_RE.exec(s || '');
     if (!m) return 0;
     const frac = parseFloat('0.' + m[4]);
-    return (
-        Number(m[1]) * 3600000 +
-        Number(m[2]) * 60000 +
-        Number(m[3]) * 1000 +
-        Math.round(frac * 1000)
-    );
+    return Number(m[1]) * 3600000 + Number(m[2]) * 60000 +
+        Number(m[3]) * 1000 + Math.round(frac * 1000);
+}
+
+function assTimeToMs(value) {
+    // 完全扁平的解析：不创建闭包、不分配临时对象/字符串、不跑正则。
+    // 任何不符合快速路径的边缘格式（含特殊空白）交给正则兜底，语义完全一致。
+    const s = value || '';
+    const len = s.length;
+    let p = 0;
+    let c;
+    let n;
+
+    while (p < len) {
+        c = s.charCodeAt(p);
+        if (c !== 32 && (c < 9 || c > 13)) break;
+        p++;
+    }
+    let h = 0; n = 0;
+    while (p < len) {
+        c = s.charCodeAt(p);
+        if (c < 48 || c > 57) break;
+        h = h * 10 + (c - 48); p++; n++;
+    }
+    if (n === 0 || s[p++] !== ':') return assTimeToMsByRegex(s);
+
+    let m = 0; n = 0;
+    while (p < len && n < 2) {
+        c = s.charCodeAt(p);
+        if (c < 48 || c > 57) break;
+        m = m * 10 + (c - 48); p++; n++;
+    }
+    if (n === 0 || s[p++] !== ':') return assTimeToMsByRegex(s);
+
+    let sec = 0; n = 0;
+    while (p < len && n < 2) {
+        c = s.charCodeAt(p);
+        if (c < 48 || c > 57) break;
+        sec = sec * 10 + (c - 48); p++; n++;
+    }
+    if (n === 0) return assTimeToMsByRegex(s);
+
+    c = s.charCodeAt(p++);
+    if (c !== 46 && c !== 58) return assTimeToMsByRegex(s); // '.' 或 ':'
+
+    let frac = 0; n = 0;
+    while (p < len && n < 3) {
+        c = s.charCodeAt(p);
+        if (c < 48 || c > 57) break;
+        frac = frac * 10 + (c - 48); p++; n++;
+    }
+    if (n === 0) return assTimeToMsByRegex(s);
+    const fracDigits = n;
+
+    while (p < len) {
+        c = s.charCodeAt(p);
+        if (c !== 32 && (c < 9 || c > 13)) break;
+        p++;
+    }
+    if (p !== len) return assTimeToMsByRegex(s);
+
+    return h * 3600000 + m * 60000 + sec * 1000 +
+        Math.round((frac * 1000) / Math.pow(10, fracDigits));
 }
 
 /** 按分隔符切分，但最多切出 n 段（最后一段保留剩余内容） */
@@ -281,7 +396,7 @@ function splitLimited(text, n) {
  * @returns {{ header: Buffer, samples: Array<{startMs:number,endMs:number,data:Buffer}> }}
  */
 function parseAss(input) {
-    const lines = input.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').split('\n');
+    const lines = normalizeSubtitleText(input).split('\n');
 
     let eventsStart = -1;
     let formatLine = -1;
@@ -298,9 +413,9 @@ function parseAss(input) {
     const headerEnd = formatLine >= 0 ? formatLine : lines.length - 1;
     const headerLines = lines.slice(0, headerEnd + 1);
     const findHeader = (key) => {
-        const line = headerLines.find((l) =>
-            new RegExp('^' + key + '\\s*:', 'i').test(l.trim())
-        );
+        // 正则按 key 只构造一次；原来落在逐行回调里，会为每行 Header 各建一个
+        const re = new RegExp('^' + key + '\\s*:', 'i');
+        const line = headerLines.find((l) => re.test(l.trim()));
         return line ? line.trim() : null;
     };
 
@@ -342,8 +457,16 @@ function parseAss(input) {
     let readOrder = 0;
     for (let i = formatLine + 1; i < lines.length; i++) {
         const line = lines[i];
-        if (!/^dialogue\s*:/i.test(line)) continue;
-        const fields = splitLimited(line.replace(/^dialogue\s*:\s*/i, ''), cols.length);
+        // 弹幕式 ASS 可达几十万行，逐行跑正则 + 正则替换是主要热点。
+        // 用 charCode 前缀比较预筛（零分配），再手工定位冒号后的字段区，
+        // 只有真正的 Dialogue 行才做后续解析。
+        if (!isDialogueLine(line)) continue;
+        let p = 8;
+        while (p < line.length && (line[p] === ' ' || line[p] === '\t')) p++;
+        if (line[p] !== ':') continue;
+        p++;
+        while (p < line.length && (line[p] === ' ' || line[p] === '\t')) p++;
+        const fields = splitLimited(line.slice(p), cols.length);
         const pick = (idx) => (idx >= 0 && idx < fields.length ? fields[idx].trim() : '');
         const startMs = assTimeToMs(pick(iStart));
         const endMs = assTimeToMs(pick(iEnd));
@@ -588,33 +711,32 @@ function audioCodecInfo(trackInfo, stsdEntry) {
 // ================== 轨道与分片构造 ==================
 
 /**
- * 把 TrackSource 的帧列表转成 mkv 样本描述。
- * 流式契约（source.streamed）只留元信息与 read() 闭包，写 Cluster 时才取字节。
+ * 给 TrackSource 的帧列表补上 mkv 需要的时间字段，直接复用契约对象。
+ *
+ * 原来每轨都要 map 出一份 O(N) 的新对象数组；这里只原地补 timeMs / durMs
+ * 和流式模式的 read() 闭包，契约里已有的 dts/cts/duration/size/offset/keyframe
+ * 全部保留。MP4 路径不读这些新增字段，两条管线互不影响。
  */
 function demuxSamplesToMkv(source, useCts) {
     const timescale = source.timescale;
-
-    return source.samples.map((s) => {
-        const timeMs = Math.max(0, Math.round(((useCts ? s.cts : s.dts) || 0) * 1000 / timescale));
-        const durMs = Math.max(0, Math.round((s.duration || 0) * 1000 / timescale));
-
+    const samples = source.samples;
+    for (let i = 0; i < samples.length; i++) {
+        const s = samples[i];
+        s.timeMs = Math.max(0, Math.round(((useCts ? s.cts : s.dts) || 0) * 1000 / timescale));
+        s.durMs = Math.max(0, Math.round((s.duration || 0) * 1000 / timescale));
         if (s.data) {
-            const data = toBuffer(s.data);
-            return { timeMs, durMs, data, size: data.length, keyframe: s.keyframe };
+            // 与原实现一致：把载荷统一成 Buffer，并保证 size 与实际字节数相同
+            s.data = toBuffer(s.data);
+            s.size = s.data.length;
+            continue;
         }
-        if (source.readSample) {
-            // 流式模式：只留元信息，写 Cluster 时才从源文件按偏移读取
-            return {
-                timeMs,
-                durMs,
-                size: s.size,
-                offset: s.offset,
-                read: () => source.readSample(s),
-                keyframe: s.keyframe,
-            };
+        if (!source.readSample) {
+            throw new Error(`Sample 缺少 data，且未提供 readSample 读取器 (${source.label})`);
         }
-        throw new Error(`Sample 缺少 data，且未提供 readSample 读取器 (${source.label})`);
-    });
+        // 流式模式：写 Cluster 时才从源文件按偏移读取
+        if (!s.read) s.read = () => source.readSample(s);
+    }
+    return samples;
 }
 
 function buildTrackEntry(track) {
@@ -676,18 +798,27 @@ function blockPayloadLength(trackNumber, sample) {
     return vintLength(trackNumber) + 3 + sample.size;
 }
 
-function simpleBlock(trackNumber, relativeTimecode, sample, data = sampleBytes(sample)) {
+/**
+ * SimpleBlock 拆成「元素头」和「帧数据」两段返回。
+ *
+ * 原来会把帧数据 copy 进一个新 Buffer，之后 flushCluster 又 Buffer.concat 一次，
+ * 等于整段媒体被复制两遍。拆开后交给 pending 聚合，只保留 concat 那一次。
+ * header.length + data.length 严格等于 simpleBlockLength()，Cues 位置不会偏。
+ */
+function simpleBlockParts(trackNumber, relativeTimecode, sample, providedData) {
+    const data = providedData !== undefined ? providedData : sampleBytes(sample);
     const track = ebmlVint(trackNumber);
     const payloadLength = track.length + 3 + data.length;
-    const result = Buffer.allocUnsafe(elLength(ID.SimpleBlock, payloadLength));
-    let p = writeElementHeader(result, 0, ID.SimpleBlock, payloadLength);
-    track.copy(result, p);
+    const header = Buffer.allocUnsafe(
+        idLength(ID.SimpleBlock) + vintLength(payloadLength) + track.length + 3
+    );
+    let p = writeElementHeader(header, 0, ID.SimpleBlock, payloadLength);
+    track.copy(header, p);
     p += track.length;
-    result.writeInt16BE(relativeTimecode, p);
+    header.writeInt16BE(relativeTimecode, p);
     p += 2;
-    result[p++] = sample.keyframe ? 0x80 : 0x00;
-    data.copy(result, p);
-    return result;
+    header[p++] = sample.keyframe ? 0x80 : 0x00;
+    return { header, data, tail: null };
 }
 
 function simpleBlockLength(trackNumber, sample) {
@@ -695,24 +826,25 @@ function simpleBlockLength(trackNumber, sample) {
 }
 
 /** 字幕需要 BlockDuration 才能控制显示时长，因此用 BlockGroup 而不是 SimpleBlock */
-function blockGroup(trackNumber, relativeTimecode, sample, data = sampleBytes(sample)) {
+function blockGroupParts(trackNumber, relativeTimecode, sample, providedData) {
+    const data = providedData !== undefined ? providedData : sampleBytes(sample);
     const track = ebmlVint(trackNumber);
-    const blockPayloadLength = track.length + 3 + data.length;
-    const blockLength = elLength(ID.Block, blockPayloadLength);
+    const blockPayload = track.length + 3 + data.length;
+    const blockLength = elLength(ID.Block, blockPayload);
     const durationElement = elUint(ID.BlockDuration, Math.max(sample.durMs, 1));
     const groupPayloadLength = blockLength + durationElement.length;
-    const result = Buffer.allocUnsafe(elLength(ID.BlockGroup, groupPayloadLength));
-    let p = writeElementHeader(result, 0, ID.BlockGroup, groupPayloadLength);
-    p = writeElementHeader(result, p, ID.Block, blockPayloadLength);
-    track.copy(result, p);
+    const header = Buffer.allocUnsafe(
+        idLength(ID.BlockGroup) + vintLength(groupPayloadLength) +
+        idLength(ID.Block) + vintLength(blockPayload) + track.length + 3
+    );
+    let p = writeElementHeader(header, 0, ID.BlockGroup, groupPayloadLength);
+    p = writeElementHeader(header, p, ID.Block, blockPayload);
+    track.copy(header, p);
     p += track.length;
-    result.writeInt16BE(relativeTimecode, p);
+    header.writeInt16BE(relativeTimecode, p);
     p += 2;
-    result[p++] = 0;
-    data.copy(result, p);
-    p += data.length;
-    durationElement.copy(result, p);
-    return result;
+    header[p++] = 0;
+    return { header, data, tail: durationElement };
 }
 
 function writeElementHeader(target, offset, id, payloadLength) {
@@ -745,18 +877,19 @@ const MAX_CLUSTER_WRITE_SIZE = 1 << 20;
  *  1) 关键帧稀疏或整段视频只有一个关键帧 —— SimpleBlock 的 int16 相对时间码会溢出；
  *  2) 视频比音轨短 —— 剩下的音频会被全部塞进最后一个 Cluster（同样溢出）。
  * @param {Array<object>} tracks
- * @returns {Array<{ ts: number, blocks: Array<{ track: object, sample: object }> }>}
+ * @returns {{ clusters: Array<{ ts: number, blocks: Array<{ track: object, sample: object }> }>, durationMs: number }}
  */
 function buildClusters(tracks) {
     const videoTrack = tracks.find((t) => t.type === TRACK_TYPE.VIDEO) || null;
     const others = tracks.filter((t) => t !== videoTrack);
     const videoSamples = videoTrack ? videoTrack.samples : [];
 
+    // 这里的 endMs 正好就是 Info.Duration，算一次即可，不用在写盘前再全量遍历一遍
     let endMs = 0;
     for (const t of tracks) {
         for (const s of t.samples) endMs = Math.max(endMs, s.timeMs + s.durMs);
     }
-    if (endMs <= 0) return [];
+    if (endMs <= 0) return { clusters: [], durationMs: endMs };
 
     const boundaries = new Set([0]);
     for (const s of videoSamples) {
@@ -825,21 +958,27 @@ function buildClusters(tracks) {
         }
         clusters.push({ ts, cueTime, blocks });
     }
-    return clusters;
+    return { clusters, durationMs: endMs };
 }
 
 /**
- * Cluster 载荷长度（不含 Cluster 自身的 ID + 尺寸字段）
+ * Cluster 载荷长度（不含 Cluster 自身的 ID + 尺寸字段）。
+ * 结果和每个 Block 的序列化长度都缓存下来，长度预算与实际写出共用一份，
+ * 不用对全部 Block 反复遍历计算。
  * @param {object} cluster
  */
 function clusterPayloadLength(cluster) {
+    if (cluster.payloadLength !== undefined) return cluster.payloadLength;
     let payload = elLength(ID.Timestamp, uintLength(cluster.ts));
-    for (const { track, sample } of cluster.blocks) {
-        payload +=
-            track.type === TRACK_TYPE.SUBTITLE
-                ? blockGroupLength(track.number, sample)
-                : simpleBlockLength(track.number, sample);
+    for (const block of cluster.blocks) {
+        if (block.elementLength === undefined) {
+            block.elementLength = block.track.type === TRACK_TYPE.SUBTITLE
+                ? blockGroupLength(block.track.number, block.sample)
+                : simpleBlockLength(block.track.number, block.sample);
+        }
+        payload += block.elementLength;
     }
+    cluster.payloadLength = payload;
     return payload;
 }
 
@@ -853,7 +992,12 @@ function clusterLength(cluster) {
 }
 
 /**
- * 把 Cluster 逐块产出（不整体拼成一个 Buffer，避免大 Cluster 占内存）
+ * 把 Cluster 逐块产出（不整体拼成一个 Buffer，避免大 Cluster 占内存）。
+ *
+ * 音视频 Block 是按时间交错的，旧实现要求「相邻同轨且 offset 连续」才批量读，
+ * 该条件几乎永远不成立，逐帧 readSync 会退化成几十万次系统调用。
+ * 这里改成按累计字节数分批，批内先按轨道分组调用 readSamples() 批量预取，
+ * 再按原时间顺序写出，交错顺序与字节布局都不变。
  * @param {object} cluster
  * @returns {Generator<Buffer>}
  */
@@ -861,36 +1005,50 @@ function* clusterChunks(cluster) {
     yield elHeader(ID.Cluster, clusterPayloadLength(cluster));
     yield elUint(ID.Timestamp, cluster.ts);
     const blocks = cluster.blocks;
+
     for (let i = 0; i < blocks.length;) {
-        const { track, sample } = blocks[i];
-        let end = i + 1;
-        let runSize = sample.size || 0;
+        let end = i;
+        let batchSize = 0;
         while (
-            typeof track.readSamples === 'function' &&
-            Number.isFinite(sample.offset) &&
             end < blocks.length &&
-            blocks[end].track === track &&
-            blocks[end].sample.offset === blocks[end - 1].sample.offset + blocks[end - 1].sample.size &&
-            runSize + blocks[end].sample.size <= MAX_CLUSTER_WRITE_SIZE
+            (end === i || batchSize + blocks[end].sample.size <= MAX_CLUSTER_WRITE_SIZE)
         ) {
-            runSize += blocks[end].sample.size;
+            batchSize += blocks[end].sample.size;
             end++;
         }
 
-        const run = blocks.slice(i, end);
-        const data =
-            run.length > 1 ? track.readSamples(run.map((block) => block.sample)) : null;
-        for (let j = 0; j < run.length; j++) {
-            const block = run[j];
-            const rel = block.sample.timeMs - cluster.ts;
+        // 字幕帧自带 data、非流式轨道没有 offset，都继续走原有的 sampleBytes()
+        const groups = new Map();
+        for (let j = i; j < end; j++) {
+            const { track, sample } = blocks[j];
+            if (!Number.isFinite(sample.offset) || sample.data) continue;
+            let list = groups.get(track);
+            if (!list) groups.set(track, (list = []));
+            list.push(sample);
+        }
+        const dataMap = new Map();
+        for (const [track, samples] of groups) {
+            if (typeof track.readSamples !== 'function') continue;
+            const buffers = track.readSamples(samples);
+            for (let k = 0; k < samples.length; k++) {
+                dataMap.set(samples[k], buffers[k]);
+            }
+        }
+
+        for (let j = i; j < end; j++) {
+            const { track, sample } = blocks[j];
+            const rel = sample.timeMs - cluster.ts;
             if (rel < -32768 || rel > 32767) {
                 throw new Error(`Sample 相对时间超出 Cluster 范围 (${rel} ms)`);
             }
-            if (block.track.type === TRACK_TYPE.SUBTITLE) {
-                yield blockGroup(block.track.number, rel, block.sample, data ? data[j] : undefined);
-            } else {
-                yield simpleBlock(block.track.number, rel, block.sample, data ? data[j] : undefined);
-            }
+            const data = dataMap.get(sample);
+            const parts = track.type === TRACK_TYPE.SUBTITLE
+                ? blockGroupParts(track.number, rel, sample, data)
+                : simpleBlockParts(track.number, rel, sample, data);
+            // 头与帧数据分开 yield：flushCluster 的 Buffer.concat 是唯一一次全量拷贝
+            yield parts.header;
+            yield parts.data;
+            if (parts.tail) yield parts.tail;
         }
         i = end;
     }
@@ -934,12 +1092,8 @@ function buildSeekHead(infoPos, tracksPos, cuesPos) {
  * @returns {Promise<{ clusters: number, durationMs: number, size: number }>}
  */
 async function muxMatroskaToWriter({ tracks, title = null, onProgress = null, signal = null, write }) {
-    let durationMs = 0;
-    for (const t of tracks) {
-        for (const s of t.samples) {
-            durationMs = Math.max(durationMs, s.timeMs + s.durMs);
-        }
-    }
+    // buildClusters 顺便算出 Info.Duration，省掉一次全量遍历
+    const { clusters, durationMs } = buildClusters(tracks);
 
     const ebmlHeader = el(
         ID.EBML,
@@ -964,8 +1118,6 @@ async function muxMatroskaToWriter({ tracks, title = null, onProgress = null, si
     const info = el(ID.Info, Buffer.concat(infoParts));
 
     const tracksBuf = el(ID.Tracks, Buffer.concat(tracks.map(buildTrackEntry)));
-
-    const clusters = buildClusters(tracks);
 
     // SeekHead 的 SeekPosition 用固定 8 字节，长度可预知
     const seekHead = buildSeekHead(0, 0, 0);
@@ -1021,10 +1173,10 @@ async function muxMatroskaToWriter({ tracks, title = null, onProgress = null, si
             await write(chunk);
             written += chunk.length;
         };
+        // 与 MP4 路径一样做进度节流，避免长视频的逐 Cluster 上报变成大量 IPC
+        const progress = createProgressThrottle(onProgress);
         const report = () => {
-            if (onProgress) {
-                onProgress(totalBytes === 0 ? 1 : Math.min(1, written / totalBytes));
-            }
+            progress.report(totalBytes === 0 ? 1 : Math.min(1, written / totalBytes));
         };
 
         await emit(ebmlHeader);
@@ -1052,10 +1204,15 @@ async function muxMatroskaToWriter({ tracks, title = null, onProgress = null, si
             }
             await flushCluster();
             report();
+            // 每若干个 Cluster 让出一次事件循环，避免长视频封装独占主进程
+            if ((i + 1) % 16 === 0) {
+                await new Promise((resolve) => setImmediate(resolve));
+                if (signal && signal.aborted) throw new Error('转封装已取消');
+            }
         }
 
         await emit(cues);
-        if (onProgress) onProgress(1);
+        progress.finish();
 
         return { clusters: clusters.length, durationMs, size: written + segmentHeaderLength };
     }

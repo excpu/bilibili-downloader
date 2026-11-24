@@ -499,9 +499,182 @@ function demuxM4s(filePath) {
     });
 }
 
+// ================== 索引式解封装：稀疏解析 + 按需读帧 ==================
+
+// 稀疏解析遇到非标准顶层结构时回退到原来的整文件顺序读取
+const LEGACY_CHUNK_SIZE = 1024 * 1024;
+// 每处理这么多个 Box / chunk 让出一次事件循环：视频、音频两路才能真正交错，
+// 也不会让 MP4Box 解析长时间独占 Electron 主进程
+const YIELD_INTERVAL = 8;
+// 单个非 mdat Box 超过这个尺寸就不走稀疏路径（元数据 Box 通常只有几十 KB）
+const MAX_SPARSE_BOX_SIZE = 16 << 20;
+// 稀疏扫描的预读窗口：连续排列的 Box 头一次读进来，避免逐 Box 发起 readSync
+const SCAN_WINDOW_SIZE = 8 << 10;
+// 读帧时的顺序预读窗口。同一轨的帧在各自 .m4s 里按 offset 单调递增，
+// 一个窗口就能覆盖绝大多数帧，避免按时间交错取帧时退化成逐帧 readSync
+const READ_AHEAD_SIZE = 1 << 20;
+
+const yieldToEventLoop = () => new Promise((resolve) => setImmediate(resolve));
+
 /**
- * 流式解析单个 M4S 文件：只解析元信息（轨道、编码配置、Sample 偏移表），
- * 不把 Sample 数据留在内存里，需要时再按偏移从文件读取。
+ * 把 reader.read() 的 Buffer 转成可交给 MP4Box 的独立 ArrayBuffer。
+ *
+ * Buffer.allocUnsafe(>=4096) 会独立分配 ArrayBuffer（byteOffset=0，byteLength 正好是
+ * 请求长度），此时直接复用即可；只有落在内存池里的小视图才需要 slice 复制。
+ * 原来无条件 slice 会让每个 1MB chunk 都多一次全量 memcpy。
+ */
+function toMp4Buffer(chunk, fileStart) {
+    const ab =
+        chunk.byteOffset === 0 && chunk.buffer.byteLength === chunk.length
+            ? chunk.buffer
+            : chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + chunk.length);
+    ab.fileStart = fileStart;
+    return ab;
+}
+
+/** 从预读窗口里解析顶层 Box 的头（8 或 16 字节），不额外发起一次 readSync */
+function parseTopLevelBoxHeader(head, pos, dataSize) {
+    if (head.length < 8) return null;
+    let size = head.readUInt32BE(0);
+    const type = head.toString('latin1', 4, 8);
+    let headerSize = 8;
+    if (size === 1) {
+        if (head.length < 16) return null;
+        size = Number(head.readBigUInt64BE(8));
+        headerSize = 16;
+    } else if (size === 0) {
+        size = dataSize - pos;
+    }
+    if (!Number.isSafeInteger(size) || size < headerSize || pos + size > dataSize) return null;
+    return { type, start: pos, size, headerSize, end: pos + size };
+}
+
+/**
+ * 稀疏喂入：元数据 Box 喂完整字节，mdat 只喂 8/16 字节头。
+ *
+ * MP4Box 处理 mdat 时是 seek 到 box.end，而下一个顶层 Box 的 fileStart 恰好等于
+ * box.end，所以跳过载荷后仍能正确解析。解析阶段 I/O 从「文件大小」降到「元数据大小」
+ * （实测 17.4MB 的 .m4s 只需约 35KB），产出的 Sample 表与整文件解析逐字段一致。
+ * 遇到无法识别的顶层结构或解析报错时返回 false，由调用方回退到整文件读取。
+ */
+async function appendMetaBoxes(mp4boxfile, reader, dataStart, dataSize, isFailed) {
+    let pos = 0;
+    let count = 0;
+    let windowStart = -1;
+    let window = null;
+
+    // 一次读一小段窗口，覆盖连续排列的 Box 头；遇到 mdat 就跳过整个载荷再重新开窗。
+    // 这样每个分片只需一次 readSync，而不是「读 Box 头 + 读 Box 内容」两次。
+    const loadWindow = (at) => {
+        try {
+            window = reader.read(dataStart + at, Math.min(SCAN_WINDOW_SIZE, dataSize - at));
+            windowStart = at;
+            return true;
+        } catch (_) {
+            return false;
+        }
+    };
+
+    while (pos + 8 <= dataSize) {
+        const windowEnd = windowStart + (window ? window.length : 0);
+        if (!window || pos < windowStart || pos + 16 > windowEnd) {
+            if (!loadWindow(pos)) return false;
+        }
+        const rel = pos - windowStart;
+        const head = window.subarray(rel, Math.min(rel + 16, window.length));
+        const box = parseTopLevelBoxHeader(head, pos, dataSize);
+        if (!box) return false;
+
+        const isMdat = box.type === 'mdat';
+        const feedLength = isMdat ? box.headerSize : box.size;
+        if (feedLength > MAX_SPARSE_BOX_SIZE) return false;
+
+        let chunk;
+        if (pos + feedLength <= windowStart + window.length) {
+            // 需要的内容都在窗口内，切出独立副本即可
+            chunk = Buffer.from(window.subarray(rel, rel + feedLength));
+        } else {
+            // 元数据 Box 跨越窗口边界（如较大的 moov），单独读完整 Box
+            try {
+                chunk = reader.read(dataStart + pos, feedLength);
+            } catch (_) {
+                return false;
+            }
+        }
+        try {
+            mp4boxfile.appendBuffer(toMp4Buffer(chunk, pos));
+        } catch (_) {
+            // 稀疏喂入时元数据 Box 是单独一段 buffer，像 trun.sample_count 被夸大这类
+            // 损坏会让 MP4Box 直接读越界抛底层异常。回退到整文件读取，让后面的
+            // checkTrunSampleCounts 等守卫给出原有的、可定位的错误信息。
+            return false;
+        }
+        if (isFailed()) return false;
+        pos = box.end;
+        if (++count % YIELD_INTERVAL === 0) await yieldToEventLoop();
+    }
+    // 尾部不足 8 字节的 padding 是合法的，其余情况说明扫描被中断
+    return dataSize - pos < 8;
+}
+
+/** 回退路径：按固定 chunk 把整个文件交给 MP4Box（保持原有兼容性） */
+async function appendWholeFile(mp4boxfile, reader, dataStart, fileSize, isFailed) {
+    let count = 0;
+    for (let pos = dataStart; pos < fileSize; pos += LEGACY_CHUNK_SIZE) {
+        const len = Math.min(LEGACY_CHUNK_SIZE, fileSize - pos);
+        let chunk;
+        try {
+            chunk = reader.read(pos, len);
+        } catch (_) {
+            // 文件被截断：停止追加，交给后面的校验给出明确错误
+            break;
+        }
+        mp4boxfile.appendBuffer(toMp4Buffer(chunk, pos - dataStart));
+        if (isFailed()) return false;
+        if (++count % YIELD_INTERVAL === 0) await yieldToEventLoop();
+    }
+    return true;
+}
+
+/**
+ * 带顺序预读窗口的帧读取器。
+ *
+ * 封装层按时间交错取帧时（MKV 的 Cluster 就是音视频交错），逐帧 readSync 会退化成
+ * 几十万次系统调用；一次读满 1MB 窗口后，后续帧几乎都能直接 subarray 取出。
+ * 视频与音频各自持有独立窗口，互不冲刷。
+ */
+function createReadAheadReader(reader, dataStart, dataSize) {
+    let cacheStart = -1;
+    let cacheBuffer = null;
+    return {
+        readAt(offset, length) {
+            if (
+                cacheBuffer &&
+                Number.isInteger(offset) &&
+                offset >= cacheStart &&
+                offset + length <= cacheStart + cacheBuffer.length
+            ) {
+                return cacheBuffer.subarray(offset - cacheStart, offset - cacheStart + length);
+            }
+            // 越界交给 file-reader 抛出原有提示；超大帧直接读，不占用窗口
+            if (length > READ_AHEAD_SIZE || !Number.isInteger(offset) || offset < 0 ||
+                offset + length > dataSize) {
+                return reader.read(dataStart + offset, length);
+            }
+            const windowSize = Math.min(READ_AHEAD_SIZE, dataSize - offset);
+            cacheBuffer = reader.read(dataStart + offset, windowSize);
+            cacheStart = offset;
+            return cacheBuffer.subarray(0, length);
+        },
+    };
+}
+
+/**
+ * 流式解析单个 M4S 文件：稀疏解析元信息（轨道、编码配置、Sample 偏移表），
+ * 不把 mdat 载荷读进内存，需要帧数据时再按偏移从文件读取。
+ *
+ * 整个解析过程是分片的 async 函数：每处理若干个 Box 就让出一次事件循环，
+ * 因此 demuxPair 里的视频、音频两路能真正交错并行，也不会冻结 Electron 主进程。
  *
  * 与 demuxM4s 的区别：demuxM4s 会把所有帧数据读进内存（适合小文件），
  * demuxM4sIndex 只保留偏移，配合流式写盘可以做到内存占用与文件大小无关。
@@ -509,197 +682,158 @@ function demuxM4s(filePath) {
  * @param {string} filePath
  * @returns {Promise<object>} TrackSource（streamed = true，含 readSample / close）
  */
-function demuxM4sIndex(filePath) {
-    return new Promise((resolve, reject) => {
-        let reader;
-        try {
-            // 报错文案沿用解封装层的说法，Sample 读不满时提示语保持不变
-            reader = createFileReader(filePath, { errorLabel: '读取 Sample 失败' });
-        } catch (err) {
-            return reject(err);
+async function demuxM4sIndex(filePath) {
+    // 报错文案沿用解封装层的说法，Sample 读不满时提示语保持不变
+    const reader = createFileReader(filePath, { errorLabel: '读取 Sample 失败' });
+    try {
+        const fileSize = reader.size;
+        const prefix = biliPrefix.detectPrefixInReader(reader);
+        // fileStart 坐标以去掉前缀后的数据流为 0，Sample 偏移可直接用于 Seek
+        const dataStart = prefix;
+        const dataSize = fileSize - dataStart;
+
+        let mp4boxfile = MP4Box.createFile(false);
+        let parseError = null;
+        const onError = (err) => {
+            parseError = new Error(`MP4Box 解析失败 (${filePath}): ${err}`);
+        };
+        mp4boxfile.onError = onError;
+        const isFailed = () => parseError !== null;
+
+        // 优先稀疏解析；结构异常或 MP4Box 报错时换一个干净实例回退到整文件读取
+        const sparseOk = await appendMetaBoxes(
+            mp4boxfile, reader, dataStart, dataSize, isFailed
+        );
+        if (!sparseOk || parseError) {
+            parseError = null;
+            mp4boxfile = MP4Box.createFile(false);
+            mp4boxfile.onError = onError;
+            await appendWholeFile(mp4boxfile, reader, dataStart, fileSize, isFailed);
+        }
+        mp4boxfile.flush();
+
+        if (parseError) throw parseError;
+        if (!mp4boxfile.moov) {
+            throw new Error(`未能完成 moov 头解析: ${filePath}`);
         }
 
-        const fail = (err) => {
-            reader.close();
-            reject(err);
+        // 全部解析完成后再取一次，轨道上的 nb_samples / duration 才是完整值
+        const trackInfo = pickTrackInfo(mp4boxfile.getInfo(), filePath);
+        let stsdEntry = getStsdEntry(mp4boxfile, trackInfo.id);
+
+        // 分片缺省值检查必须在 cleanBuffers() 之前（依赖 moof/traf 结构）
+        const defaults = checkFragmentDefaults(mp4boxfile, trackInfo.id);
+        if (defaults.length > 0) {
+            throw new Error(`分片缺少缺省 Sample 信息: ${filePath}: ${defaults[0]}`);
+        }
+
+        // 趁输入还没关闭，把解码器配置子 Box（avcC/hvcC/av1C/esds/dfLa 等）
+        // 的原始字节读出来并标记为原样输出。
+        // MP4Box 只对没有自定义 write() 的 Box 填充 .data，avcC 之类必须自己切。
+        if (stsdEntry && Array.isArray(stsdEntry.boxes)) {
+            for (const b of stsdEntry.boxes) readBoxPayloadVerbatim(reader, dataStart, b);
+        }
+
+        const rawTrak = mp4boxfile.getTrackById(trackInfo.id);
+        const rawSamples = (rawTrak && rawTrak.samples) || [];
+        if (rawSamples.length === 0) {
+            throw new Error(`未能提取到有效媒体帧: ${filePath}`);
+        }
+
+        // trun.sample_count 被夸大时，MP4Box 会读到 Box 之外的垃圾数据但仍然成功建表
+        const trunProblem = checkTrunSampleCounts(
+            mp4boxfile,
+            trackInfo.id,
+            rawSamples.length
+        );
+        if (trunProblem) {
+            throw new Error(`分片 Sample 数量异常 (${filePath}): ${trunProblem}`);
+        }
+        if (
+            Number.isInteger(trackInfo.nb_samples) &&
+            trackInfo.nb_samples > 0 &&
+            trackInfo.nb_samples !== rawSamples.length
+        ) {
+            throw new Error(
+                `轨道声明的 Sample 数 (${trackInfo.nb_samples}) 与实际解析出的数量 ` +
+                    `(${rawSamples.length}) 不一致，文件可能不完整: ${filePath}`
+            );
+        }
+
+        // 非分片文件（progressive 路径）的末帧 duration 依赖 mdhd.duration，
+        // Bilibili 的 m4s 里 mdhd.duration 恒为 0，需要用 stts 末段时长补回
+        repairLastSampleDuration(mp4boxfile, trackInfo.id, rawSamples);
+
+        const samples = rawSamples.map(
+            (s) => toContractSample(s, () => s.description_index)
+        );
+
+        const offsetProblem = checkSampleOffsets(samples, dataSize, filePath);
+        if (offsetProblem) {
+            throw new Error(`Sample 偏移表无效: ${offsetProblem}`);
+        }
+
+        // 多 Sample Description 的轨道，配置 Box 要按帧自己的 description_index 取
+        if (
+            stsdEntry &&
+            stsdEntry.boxes &&
+            samples.some((s) => s.descriptionIndex > 0)
+        ) {
+            const firstIndex = samples[0].descriptionIndex;
+            if (firstIndex > 0) {
+                stsdEntry = getStsdEntry(mp4boxfile, trackInfo.id, firstIndex);
+            }
+        }
+
+        const ahead = createReadAheadReader(reader, dataStart, dataSize);
+        const readSample = (sample) => {
+            if (reader.closed) throw new Error('M4S 文件已关闭，无法读取 Sample');
+            return ahead.readAt(sample.offset, sample.size);
+        };
+        const readSamples = (requestedSamples) => {
+            const result = new Array(requestedSamples.length);
+            let i = 0;
+            while (i < requestedSamples.length) {
+                let end = i + 1;
+                let runSize = requestedSamples[i].size;
+                while (
+                    end < requestedSamples.length &&
+                    runSize + requestedSamples[end].size <= MAX_BATCH_READ_SIZE &&
+                    requestedSamples[end].offset ===
+                        requestedSamples[end - 1].offset + requestedSamples[end - 1].size
+                ) {
+                    runSize += requestedSamples[end].size;
+                    end++;
+                }
+
+                const run = ahead.readAt(requestedSamples[i].offset, runSize);
+                let offset = 0;
+                for (let j = i; j < end; j++) {
+                    const size = requestedSamples[j].size;
+                    result[j] = run.subarray(offset, offset + size);
+                    offset += size;
+                }
+                i = end;
+            }
+            return result;
         };
 
-        try {
-            const fileSize = reader.size;
-            const prefix = biliPrefix.detectPrefixInReader(reader);
-            // fileStart 坐标以去掉前缀后的数据流为 0，Sample 偏移可直接用于 Seek
-            const dataStart = prefix;
-            const dataSize = fileSize - dataStart;
+        // mp4box 已不再需要底层 Buffer，及时释放
+        mp4boxfile.stream.cleanBuffers();
 
-            const mp4boxfile = MP4Box.createFile(false);
-            let trackInfo = null;
-            let stsdEntry = null;
-            let parseError = null;
-
-            mp4boxfile.onError = (err) => {
-                parseError = new Error(`MP4Box 解析失败 (${filePath}): ${err}`);
-            };
-
-            const CHUNK_SIZE = 1024 * 1024;
-            for (let pos = dataStart; pos < fileSize; pos += CHUNK_SIZE) {
-                const len = Math.min(CHUNK_SIZE, fileSize - pos);
-                let chunk;
-                try {
-                    chunk = reader.read(pos, len);
-                } catch (_) {
-                    // 文件被截断：停止追加，交给后面的校验给出明确错误
-                    break;
-                }
-                const arrayBuffer = chunk.buffer.slice(
-                    chunk.byteOffset,
-                    chunk.byteOffset + chunk.length
-                );
-                arrayBuffer.fileStart = pos - dataStart;
-                mp4boxfile.appendBuffer(arrayBuffer);
-                if (parseError) break;
-
-                if (!trackInfo) {
-                    const info = mp4boxfile.moov ? mp4boxfile.getInfo() : null;
-                    if (info && info.tracks && info.tracks.length > 0) {
-                        trackInfo = pickTrackInfo(info, filePath);
-                        stsdEntry = getStsdEntry(mp4boxfile, trackInfo.id);
-                    }
-                }
-            }
-            mp4boxfile.flush();
-
-            if (parseError) return fail(parseError);
-            if (!trackInfo) {
-                return fail(new Error(`未能完成 moov 头解析: ${filePath}`));
-            }
-
-            // 循环里拿到的是 moov 刚解析完时的快照，之后追加的分片还没统计进去；
-            // 全部解析完再取一次，轨道上的 nb_samples / duration 才是完整值
-            {
-                const finalInfo = mp4boxfile.moov ? mp4boxfile.getInfo() : null;
-                if (finalInfo && finalInfo.tracks && finalInfo.tracks.length > 0) {
-                    trackInfo = pickTrackInfo(finalInfo, filePath);
-                }
-            }
-
-            // 分片缺省值检查必须在 cleanBuffers() 之前（依赖 moof/traf 结构）
-            const defaults = checkFragmentDefaults(mp4boxfile, trackInfo.id);
-            if (defaults.length > 0) {
-                return fail(
-                    new Error(`分片缺少缺省 Sample 信息: ${filePath}: ${defaults[0]}`)
-                );
-            }
-
-            // 趁输入还没关闭，把解码器配置子 Box（avcC/hvcC/av1C/esds/dfLa 等）
-            // 的原始字节读出来并标记为原样输出。
-            // MP4Box 只对没有自定义 write() 的 Box 填充 .data，avcC 之类必须自己切。
-            if (stsdEntry && Array.isArray(stsdEntry.boxes)) {
-                for (const b of stsdEntry.boxes) readBoxPayloadVerbatim(reader, dataStart, b);
-            }
-
-            const rawTrak = mp4boxfile.getTrackById(trackInfo.id);
-            const rawSamples = (rawTrak && rawTrak.samples) || [];
-            if (rawSamples.length === 0) {
-                return fail(new Error(`未能提取到有效媒体帧: ${filePath}`));
-            }
-
-            // trun.sample_count 被夸大时，MP4Box 会读到 Box 之外的垃圾数据但仍然成功建表
-            const trunProblem = checkTrunSampleCounts(
-                mp4boxfile,
-                trackInfo.id,
-                rawSamples.length
-            );
-            if (trunProblem) {
-                return fail(new Error(`分片 Sample 数量异常 (${filePath}): ${trunProblem}`));
-            }
-            if (
-                Number.isInteger(trackInfo.nb_samples) &&
-                trackInfo.nb_samples > 0 &&
-                trackInfo.nb_samples !== rawSamples.length
-            ) {
-                return fail(
-                    new Error(
-                        `轨道声明的 Sample 数 (${trackInfo.nb_samples}) 与实际解析出的数量 ` +
-                            `(${rawSamples.length}) 不一致，文件可能不完整: ${filePath}`
-                    )
-                );
-            }
-
-            // 非分片文件（progressive 路径）的末帧 duration 依赖 mdhd.duration，
-            // Bilibili 的 m4s 里 mdhd.duration 恒为 0，需要用 stts 末段时长补回
-            repairLastSampleDuration(mp4boxfile, trackInfo.id, rawSamples);
-
-            const samples = rawSamples.map(
-                (s) => toContractSample(s, () => s.description_index)
-            );
-
-            const offsetProblem = checkSampleOffsets(samples, dataSize, filePath);
-            if (offsetProblem) {
-                return fail(new Error(`Sample 偏移表无效: ${offsetProblem}`));
-            }
-
-            // 多 Sample Description 的轨道，配置 Box 要按帧自己的 description_index 取
-            if (
-                stsdEntry &&
-                stsdEntry.boxes &&
-                samples.some((s) => s.descriptionIndex > 0)
-            ) {
-                const firstIndex = samples[0].descriptionIndex;
-                if (firstIndex > 0) {
-                    stsdEntry = getStsdEntry(mp4boxfile, trackInfo.id, firstIndex);
-                }
-            }
-
-            const readSample = (sample) => {
-                if (reader.closed) throw new Error('M4S 文件已关闭，无法读取 Sample');
-                return reader.read(dataStart + sample.offset, sample.size);
-            };
-            const readSamples = (requestedSamples) => {
-                const result = new Array(requestedSamples.length);
-                let i = 0;
-                while (i < requestedSamples.length) {
-                    let end = i + 1;
-                    let runSize = requestedSamples[i].size;
-                    while (
-                        end < requestedSamples.length &&
-                        runSize + requestedSamples[end].size <= MAX_BATCH_READ_SIZE &&
-                        requestedSamples[end].offset ===
-                            requestedSamples[end - 1].offset + requestedSamples[end - 1].size
-                    ) {
-                        runSize += requestedSamples[end].size;
-                        end++;
-                    }
-
-                    const run = reader.read(dataStart + requestedSamples[i].offset, runSize);
-                    let offset = 0;
-                    for (let j = i; j < end; j++) {
-                        const size = requestedSamples[j].size;
-                        result[j] = run.subarray(offset, offset + size);
-                        offset += size;
-                    }
-                    i = end;
-                }
-                return result;
-            };
-
-            // mp4box 已不再需要底层 Buffer，及时释放
-            mp4boxfile.stream.cleanBuffers();
-
-            resolve(
-                createTrackSource({
-                    trackInfo,
-                    stsdEntry,
-                    samples,
-                    readSample,
-                    readSamples,
-                    close: reader.close,
-                    label: filePath,
-                })
-            );
-        } catch (err) {
-            fail(err);
-        }
-    });
+        return createTrackSource({
+            trackInfo,
+            stsdEntry,
+            samples,
+            readSample,
+            readSamples,
+            close: reader.close,
+            label: filePath,
+        });
+    } catch (err) {
+        reader.close();
+        throw err;
+    }
 }
 
 module.exports = {

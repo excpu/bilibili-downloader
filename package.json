@@ -1,11 +1,11 @@
 {
     "name": "bilibili-downloader",
-    "version": "1.4.1",
+    "version": "2.0.0",
     "main": "main.js",
     "scripts": {
         "start": "electron .",
         "build": "electron-builder",
-        "test": "node --test test/auth-refresh-check.js test/account-popover-check.js test/multi-part-check.js test/live-danmaku-protocol-check.js test/danmakuji-check.js test/download-pause-check.js test/startup-settings-check.js test/gaia-vgate-check.js && node test/js-media-check.js",
+        "test": "node --test test/auth-refresh-check.js test/account-popover-check.js test/multi-part-check.js test/live-danmaku-protocol-check.js test/danmakuji-check.js test/download-pause-check.js test/startup-settings-check.js test/gaia-vgate-check.js test/subtitle-check.js && node test/js-media-check.js",
         "test:account": "node --test test/account-popover-check.js"
     },
     "keywords": [

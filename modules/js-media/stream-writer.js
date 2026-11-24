@@ -2,6 +2,43 @@
 // 顺序写文件的辅助封装：写满内部流缓冲时等待 drain，保证不会把整段媒体堆在内存里。
 const fs = require('fs');
 
+// 封装层聚合的 chunk 约 1MB；把流内部缓冲调到同一量级，避免每次 write() 都因为
+// 默认的 16KB highWaterMark 返回 false 而多等一轮 drain 事件。
+const WRITE_HIGH_WATER_MARK = 1 << 20;
+
+/**
+ * 进度回调节流。
+ *
+ * 封装层每写出约 1MB 就会 report() 一次，批量合并 1GB 文件会产生上千条
+ * merge-progress IPC 消息并在渲染进程触发同样多次重绘。
+ * 按「最短间隔 + 最小步长」合并上报，末尾的 100% 始终送达。
+ * @param {(progress: number) => void} onProgress
+ * @param {{minIntervalMs?: number, minStep?: number}} [options]
+ */
+function createProgressThrottle(onProgress, options = {}) {
+    const minIntervalMs = options.minIntervalMs ?? 100;
+    const minStep = options.minStep ?? 0.005;
+    let lastTime = 0;
+    let lastValue = -1;
+    return {
+        report(value) {
+            if (!onProgress) return;
+            const p = Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0;
+            const now = Date.now();
+            if (p < 1 && now - lastTime < minIntervalMs && p - lastValue < minStep) return;
+            lastTime = now;
+            lastValue = p;
+            onProgress(p);
+        },
+        finish() {
+            if (!onProgress) return;
+            lastTime = Date.now();
+            lastValue = 1;
+            onProgress(1);
+        },
+    };
+}
+
 /**
  * 创建一个带背压处理的顺序文件写入器
  * @param {string} filePath
@@ -13,7 +50,7 @@ const fs = require('fs');
  * }}
  */
 function createFileWriter(filePath) {
-    const stream = fs.createWriteStream(filePath);
+    const stream = fs.createWriteStream(filePath, { highWaterMark: WRITE_HIGH_WATER_MARK });
     let failure = null;
     let written = 0;
 
@@ -66,4 +103,4 @@ function createFileWriter(filePath) {
     return { write, close, abort, bytesWritten: () => written };
 }
 
-module.exports = { createFileWriter };
+module.exports = { createFileWriter, createProgressThrottle };

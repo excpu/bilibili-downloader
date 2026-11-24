@@ -22,11 +22,15 @@ const { muxFragmentedMp4 } = require('./mp4');
 const { buildMkvFile } = require('./matroska');
 const { m4sToM4a, m4sToM4aBuffer, probeM4sAudio } = require('./m4a');
 const { m4sToFlac, m4sToFlacBuffer, probeFlacAudio } = require('./flac');
-const { analyzeMp4Audio } = require('./mp4-audio-reader');
+const { probeAudioEntryType } = require('./mp4-audio-reader');
 const { createFileReader } = require('./file-reader');
 
 /**
  * 并行解复用视频与音频 .m4s，返回两个统一数据契约 TrackSource。
+ *
+ * demuxM4sIndex 是分片的 async 函数（每处理若干个 Box 让出一次事件循环），
+ * 所以这里同时启动两路时它们会真正交错执行，而不是被同步循环卡成串行；
+ * 同时也避免长时间独占 Electron 主进程导致界面冻结。
  * 任一路径传 null 表示该轨不存在（纯音频 / 纯视频），对应值为 null。
  * 调用方负责在 finally 里 close()。
  * @param {string|null} videoM4sPath
@@ -177,19 +181,6 @@ const AUDIO_OUTPUT_CODECS = {
     '.mkv': ['mp4a', 'flac', 'fLaC', 'ec-3', 'ac-3', 'opus', 'alac'],
 };
 
-/** 探测编码时用的解析参数：不同容器对编码的要求不同 */
-const PROBE_OPTIONS = {
-    '.m4a': { supportedCodecs: ['mp4a'], requireEsds: true, codecLabel: 'AAC（mp4a）', errorSubject: 'M4A 转封装' },
-    '.flac': { supportedCodecs: ['fLaC'], requireEsds: false, codecLabel: 'FLAC（fLaC）', errorSubject: 'FLAC 转封装' },
-    // 纯音频 MKV 先只探测不写文件，放宽到全部受支持编码
-    '.mkv': {
-        supportedCodecs: ['mp4a', 'flac', 'fLaC', 'ec-3', 'ac-3', 'opus', 'alac'],
-        requireEsds: false,
-        codecLabel: 'AAC/FLAC/E-AC3/AC-3/Opus/ALAC',
-        errorSubject: 'MKV 音频封装',
-    },
-};
-
 /** 归一化编码名：fLaC（MP4 Sample Entry）与 flac（Matroska codec 前缀）视为同一种 */
 function normalizeCodec(codec) {
     const c = String(codec || '').toLowerCase();
@@ -296,7 +287,7 @@ function checkAudioConversion(inputPath, outputPath) {
         info = ext === '.flac'
             ? probeFlacAudio(inputPath)
             : ext === '.mkv'
-                ? probeAudioCodecWithReader(inputPath, PROBE_OPTIONS['.mkv'])
+                ? probeAudioCodecWithReader(inputPath)
                 : probeM4sAudio(inputPath);
     } catch (err) {
         const m = /不支持的音频编码 '([^']+)'/.exec(err.message || '');
@@ -322,15 +313,18 @@ function checkAudioConversion(inputPath, outputPath) {
 }
 
 /**
- * 用共享解析器探测音频编码（供纯音频 MKV 这类"容器宽、编码多"的场景）
+ * 轻量探测音频编码：只读 stsd 里的 Sample Entry 类型，不解析分片、不构造样本表。
+ *
+ * 批量合并里这一步发生在 demuxM4sIndex 之前，原先走完整解析会把音频 .m4s
+ * 的 moof/trun 全部扫一遍并建一份 O(N) 样本表，紧接着又完整解析一遍。
+ * 编码白名单由 checkAudioConversion 用 AUDIO_OUTPUT_CODECS 统一判定。
  * @param {string} inputPath
- * @param {object} probeOptions analyzeMp4Audio 的选项
+ * @returns {{ codec: string }}
  */
-function probeAudioCodecWithReader(inputPath, probeOptions) {
+function probeAudioCodecWithReader(inputPath) {
     const reader = createFileReader(inputPath);
     try {
-        const source = analyzeMp4Audio(reader, probeOptions);
-        return { codec: source.codec, sampleRate: source.sampleRate, channelCount: source.channelCount };
+        return probeAudioEntryType(reader);
     } finally {
         reader.close();
     }
@@ -347,7 +341,7 @@ function probeAudioCodecWithReader(inputPath, probeOptions) {
  */
 function probeAudioCodec(inputPath) {
     try {
-        return probeAudioCodecWithReader(inputPath, PROBE_OPTIONS['.mkv']).codec || '';
+        return probeAudioCodecWithReader(inputPath).codec || '';
     } catch (err) {
         // 编码不在放行列表里时，解析器会把 Sample Entry 类型写进报错文案，直接取回
         const m = /不支持的音频编码 '([^']+)'/.exec(err.message || '');

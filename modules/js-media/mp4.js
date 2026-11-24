@@ -7,7 +7,7 @@
 'use strict';
 
 const MP4Box = require('mp4box');
-const { createFileWriter } = require('./stream-writer');
+const { createFileWriter, createProgressThrottle } = require('./stream-writer');
 const { audioTrackParams } = require('./track-source');
 
 // 写盘聚合阈值：把细碎的小帧（音频帧可能只有几百字节）聚成较大的写入块，减少 write 次数
@@ -174,8 +174,8 @@ function checkWriteRange(name, value, min, max) {
     }
 }
 
-function buildTraf(trackId, baseDts, samples, isVideo) {
-    const n = samples.length;
+function buildTraf(trackId, baseDts, samples, from, to, isVideo) {
+    const n = to - from;
     const trunSize = 20 + n * 16;
     const size = 8 + 16 + 20 + trunSize;
     const b = Buffer.alloc(size);
@@ -194,7 +194,8 @@ function buildTraf(trackId, baseDts, samples, isVideo) {
     b.writeUInt32BE(n, p + 12);
     const dataOffsetPos = p + 16;
     p += 20;
-    for (const s of samples) {
+    for (let i = from; i < to; i++) {
+        const s = samples[i];
         // 三个字段分别用 writeUInt32BE / writeUInt32BE / writeInt32BE 写出，
         // 越界只会得到 Node 的 RangeError（不带 Sample 序号），这里提前给出可定位的报错
         checkWriteRange('duration', s.duration, 0, 0xffffffff);
@@ -255,12 +256,14 @@ function pickFragmentStarts(vs, timescale) {
  * 按视频关键帧切分片：每个分片 = 1 个 moof（视频 traf + 音频 traf）+ 1 个 mdat，
  * 音频按时间对齐到相同的分片里，保证 sidx 引用的字节范围内视频从关键帧开始
  *
- * 只产出 moof 和样本范围，mdat 里的帧数据在写盘时才通过 readSample() 读取，
- * 因此内存占用与视频总长度无关。
+ * 只产出 moof 和样本区间（不 slice 出段数组），mdat 里的帧数据在写盘时才通过
+ * readSample() 读取，因此内存占用与视频总长度无关。
  *
  * @param {{ id: number, timescale: number, samples: Array }} video
  * @param {{ id: number, timescale: number, samples: Array }} audio
- * @returns {Array<{ moof: Buffer, mdatSize: number, videoSamples: Array, audioSamples: Array, duration: number, earliestPts: number }>}
+ * @returns {Array<{ moof: Buffer, mdatSize: number, videoSamples: Array,
+ *   videoFrom: number, videoTo: number, audioSamples: Array,
+ *   audioFrom: number, audioTo: number, duration: number, earliestPts: number }>}
  */
 function buildFragments(video, audio) {
     const vs = video.samples;
@@ -286,25 +289,36 @@ function buildFragments(video, audio) {
         }
     }
 
+    // 只保存区间，不为每个分片 slice 出一份段数组：
+    // 这些数组原本会一直被 fragments 持有到写盘结束，长视频下是两份 O(N) 的引用副本
     const fragments = [];
     let ai = 0;
     for (let k = 0; k < starts.length; k++) {
         const vFrom = starts[k];
         const vTo = ends[k];
-        const vSeg = vs.slice(vFrom, vTo);
         const isLast = k + 1 === starts.length;
 
         const aFrom = ai;
         if (isLast) {
             ai = as.length;
         } else {
-            const endVideoTime = vs[vTo].dts / video.timescale;
-            while (ai < as.length && as[ai].dts / audio.timescale < endVideoTime) ai++;
+            // 整数交叉相乘等价于原来的浮点比较，省掉逐帧除法也避免精度误差；
+            // dts 极端大导致乘积超出安全整数时退回原来的浮点路径
+            const boundary = vs[vTo].dts * audio.timescale;
+            const exact = Number.isSafeInteger(boundary);
+            while (ai < as.length) {
+                const before = exact
+                    ? as[ai].dts * video.timescale < boundary
+                    : as[ai].dts / audio.timescale < vs[vTo].dts / video.timescale;
+                if (!before) break;
+                ai++;
+            }
         }
-        const aSeg = as.slice(aFrom, ai);
 
-        const trafV = buildTraf(video.id, vSeg[0].dts, vSeg, true);
-        const trafA = aSeg.length ? buildTraf(audio.id, aSeg[0].dts, aSeg, false) : null;
+        const trafV = buildTraf(video.id, vs[vFrom].dts, vs, vFrom, vTo, true);
+        const trafA = ai > aFrom
+            ? buildTraf(audio.id, as[aFrom].dts, as, aFrom, ai, false)
+            : null;
 
         const moofSize = 8 + 16 + trafV.buf.length + (trafA ? trafA.buf.length : 0);
         const moof = Buffer.alloc(moofSize);
@@ -314,36 +328,44 @@ function buildFragments(video, audio) {
 
         let mdatPos = 8;
         let p = 24;
-        for (const [traf, segSamples] of [[trafV, vSeg], [trafA, aSeg]]) {
+        for (const [traf, samples, from, to] of [
+            [trafV, vs, vFrom, vTo],
+            [trafA, as, aFrom, ai],
+        ]) {
             if (!traf) continue;
             traf.buf.writeUInt32BE(moofSize + mdatPos, traf.dataOffsetPos);
             traf.buf.copy(moof, p);
             p += traf.buf.length;
-            for (const s of segSamples) {
-                if (!Number.isFinite(s.size)) {
+            for (let i = from; i < to; i++) {
+                const size = samples[i].size;
+                if (!Number.isFinite(size)) {
                     throw new Error('Sample 缺少 size，无法计算 mdat 布局');
                 }
-                mdatPos += s.size;
+                mdatPos += size;
             }
         }
 
         // sidx 的 first_presentation_time 是"该范围内第一个随机访问点的呈现时间"，
         // 也就是分片首帧（关键帧）的 cts，而不是整段里的最小 cts
         let earliestPts = Infinity;
-        if (vSeg.length > 0) {
-            earliestPts = vSeg[0].cts;
-        } else if (aSeg.length > 0) {
-            earliestPts = aSeg[0].cts;
+        if (vTo > vFrom) {
+            earliestPts = vs[vFrom].cts;
+        } else if (ai > aFrom) {
+            earliestPts = as[aFrom].cts;
         }
         let duration = 0;
-        for (const s of vSeg) {
-            duration += s.duration;
+        for (let i = vFrom; i < vTo; i++) {
+            duration += vs[i].duration;
         }
         fragments.push({
             moof,
             mdatSize: mdatPos,
-            videoSamples: vSeg,
-            audioSamples: aSeg,
+            videoSamples: vs,
+            videoFrom: vFrom,
+            videoTo: vTo,
+            audioSamples: as,
+            audioFrom: aFrom,
+            audioTo: ai,
             duration,
             earliestPts: Number.isFinite(earliestPts) ? earliestPts : 0,
         });
@@ -392,7 +414,7 @@ function buildSidx(trackId, timescale, fragments) {
                 `第 ${i + 1} 个分片的时长无法用 sidx 表示（32 位无符号，实际 ${f.duration}）`
             );
         }
-        const first = f.videoSamples.length > 0 ? f.videoSamples[0] : null;
+        const first = f.videoTo > f.videoFrom ? f.videoSamples[f.videoFrom] : null;
         // 分片首帧是关键帧时，本封装写出的 sample_flags 是 depends_on=2 且非 non_sync，
         // 属于闭合 GOP 的随机访问点（SAP_type=1）；否则该分片不能独立起播
         const isSap = !first || first.keyframe;
@@ -443,9 +465,11 @@ async function writeFragments({
     const abortIfRequested = () => {
         if (signal && signal.aborted) throw new Error('转封装已取消');
     };
+    // 每写出约 1MB 就会触发一次 report，批量合并时会产生上千条进度 IPC；
+    // 交给节流器按时间间隔 / 步长合并，末尾由 finish() 保证送达 100%
+    const progress = createProgressThrottle(onProgress);
     const report = () => {
-        if (!onProgress) return;
-        onProgress(totalBytes === 0 ? 1 : Math.min(1, writtenBytes / totalBytes));
+        progress.report(totalBytes === 0 ? 1 : Math.min(1, writtenBytes / totalBytes));
     };
 
     await write(initSegment);
@@ -470,11 +494,11 @@ async function writeFragments({
         writtenBytes += buf.length;
     };
 
-    const pushSamples = async (samples, readSample, readSamples) => {
-        for (let start = 0; start < samples.length;) {
+    const pushSamples = async (samples, from, to, readSample, readSamples) => {
+        for (let start = from; start < to;) {
             let end = start;
             let batchSize = 0;
-            while (end < samples.length) {
+            while (end < to) {
                 const size = samples[end].size;
                 if (end > start && batchSize + size > FLUSH_THRESHOLD) break;
                 batchSize += size;
@@ -492,6 +516,7 @@ async function writeFragments({
         }
     };
 
+    let fragmentIndex = 0;
     for (const fragment of fragments) {
         abortIfRequested();
         push(fragment.moof);
@@ -503,16 +528,28 @@ async function writeFragments({
         push(header);
         if (pendingSize >= FLUSH_THRESHOLD) await flush();
 
-        await pushSamples(fragment.videoSamples, readVideoSample, readVideoSamples);
-        await pushSamples(fragment.audioSamples, readAudioSample, readAudioSamples);
+        await pushSamples(
+            fragment.videoSamples, fragment.videoFrom, fragment.videoTo,
+            readVideoSample, readVideoSamples
+        );
+        await pushSamples(
+            fragment.audioSamples, fragment.audioFrom, fragment.audioTo,
+            readAudioSample, readAudioSamples
+        );
+
+        // 每若干个分片主动让出一次事件循环：
+        // await write() 在流缓冲有空闲时只让出微任务，长视频的封装仍会独占主进程
+        if (++fragmentIndex % 64 === 0) {
+            await new Promise((resolve) => setImmediate(resolve));
+            abortIfRequested();
+        }
     }
 
     if (pendingSize > 0) {
         const chunk = pending.length === 1 ? pending[0] : Buffer.concat(pending, pendingSize);
         await write(chunk);
     }
-    report();
-    if (onProgress) onProgress(1);
+    progress.finish();
 }
 
 /**

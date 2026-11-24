@@ -524,6 +524,65 @@ function collectFragmentedSamples(reader, moov, moofs, trackId) {
  * @param {{ size: number, read: Function }} reader
  */
 /**
+ * 只探测音频编码名（MP4 Sample Entry 类型），不解析 moof/trun、不构造样本表。
+ *
+ * 容器选择前的探测只需要编码名；原先走 analyzeMp4Audio 会扫描所有顶层 Box 头、
+ * 解析全部分片并构造 O(N) 的 Sample 数组，紧接着 demuxM4sIndex 又完整解析一遍。
+ * 这里只读 moov -> trak -> mdia -> minf -> stbl -> stsd 路径上的几个小 Box，
+ * 实测把探测阶段的 readSync 从数百次降到个位数。
+ * @param {{ size: number, read: (offset: number, length: number) => Buffer }} reader
+ * @returns {{ codec: string }}
+ */
+function probeAudioEntryType(reader) {
+    const prefix = detectBiliPrefix(reader);
+    const limit = reader.size;
+
+    let moov = null;
+    let pos = prefix;
+    while (pos + 8 <= limit) {
+        const box = readBoxHeader(reader, pos, limit);
+        if (!box) break;
+        if (box.type === 'moov') {
+            moov = box;
+            break;
+        }
+        pos = box.end;
+    }
+    if (!moov) throw new Error('未找到 moov：输入不是有效的 MP4/M4S 文件');
+
+    const traks = childBoxes(reader, moov).filter((b) => b.type === 'trak');
+    if (traks.length === 0) throw new Error('moov 中没有任何轨道');
+
+    let trak = null;
+    for (const candidate of traks) {
+        const mdia = findBox(reader, candidate, 'mdia');
+        if (!mdia) continue;
+        const hdlr = findBox(reader, mdia, 'hdlr');
+        if (hdlr && parseHdlr(reader, hdlr) === 'soun') {
+            trak = candidate;
+            break;
+        }
+    }
+    if (!trak) trak = traks[0];
+
+    const mdia = requireBox(reader, trak, 'mdia', 'trak');
+    const minf = requireBox(reader, mdia, 'minf', 'mdia');
+    const stbl = requireBox(reader, minf, 'stbl', 'minf');
+    const stsd = requireBox(reader, stbl, 'stsd', 'stbl');
+
+    // stsd 头部 4 字节 version/flags + 4 字节 entry_count，随后是第一个 Sample Entry
+    const head = reader.read(stsd.start + stsd.headerSize, 8);
+    if (head.readUInt32BE(4) < 1) {
+        throw new Error('stsd 中没有 Sample Entry，无法确定音频编码');
+    }
+    const entry = readBoxHeader(
+        reader, stsd.start + stsd.headerSize + 8, stsd.end
+    );
+    if (!entry) throw new Error('stsd 中的 Sample Entry 已损坏');
+    return { codec: entry.type };
+}
+
+/**
  * 解析音频源文件：定位音频轨道、编码配置与全部样本
  *
  * @param {{ size: number, read: (offset: number, length: number) => Buffer }} reader
@@ -663,6 +722,7 @@ function analyzeMp4Audio(reader, options = {}) {
 
 module.exports = {
     analyzeMp4Audio,
+    probeAudioEntryType,
     readBoxHeader,
     childBoxes,
     findBox,

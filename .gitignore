@@ -5,3 +5,4 @@ dist/
 .vscode
 test/test-output/
 .github/instructions
+.workbuddy

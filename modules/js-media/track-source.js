@@ -216,6 +216,8 @@ function createTrackSource({
 
     const normalized = samples.map((s, i) => normalizeSample(s, label, i));
     const streamed = typeof readSample === 'function';
+    // 时长只用算一次：解封装、封装与门面里都会用到 durationUnits()
+    let cachedDurationUnits = -1;
 
     const source = {
         label,
@@ -249,11 +251,14 @@ function createTrackSource({
         },
 
         durationUnits() {
-            let end = 0;
-            for (const s of normalized) {
-                end = Math.max(end, s.dts + s.duration);
+            if (cachedDurationUnits < 0) {
+                let end = 0;
+                for (const s of normalized) {
+                    end = Math.max(end, s.dts + s.duration);
+                }
+                cachedDurationUnits = end;
             }
-            return end;
+            return cachedDurationUnits;
         },
 
         close() {

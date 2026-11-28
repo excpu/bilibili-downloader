@@ -10,6 +10,30 @@ if (!app.requestSingleInstanceLock()) {
 }
 
 function startPrimaryInstance() {
+    // 从 Node.js 默认 TLS 信任库中剔除 eMudhra / emSign 根证书（仅启动时执行一次，运行时零开销）
+    try {
+        const tls = require('tls');
+        const crypto = require('crypto');
+        if (typeof tls.setDefaultCACertificates === 'function') {
+            const baseCerts = typeof tls.getCACertificates === 'function'
+                ? tls.getCACertificates('default')
+                : tls.rootCertificates;
+            const filteredCerts = baseCerts.filter((pem) => {
+                try {
+                    const cert = new crypto.X509Certificate(pem);
+                    return !/emSign|eMudhra/i.test(cert.subject);
+                } catch {
+                    return true;
+                }
+            });
+            if (filteredCerts.length > 0 && filteredCerts.length < baseCerts.length) {
+                tls.setDefaultCACertificates(filteredCerts);
+            }
+        }
+    } catch (err) {
+        console.warn('[Security] 更新 Node 默认 CA 信任库失败:', err);
+    }
+
     const path = require('path');
     const registerIpc = require('./ipc');
     const { hasActiveDownloads, pauseAllDownloads } = require('./ipc/download');

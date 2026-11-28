@@ -758,6 +758,11 @@ async function taskManager() {
             currentTask.needFetchCid = false;
         }
 
+        const statusEl = document.getElementById(`status-${currentTask.uid}`);
+        if (statusEl) {
+            statusEl.textContent = '准备下载中';
+            statusEl.style.color = 'var(--brand)';
+        }
         currentTask.downloading = true;
         const result = await window.electronAPI.invoke('downloadTarget', currentTask);
         currentTask.downloading = false;

@@ -126,6 +126,9 @@ function isUnrecoverableError(err) {
     // 注意：408(超时), 416(范围可纠正), 429(限流), 5xx(服务端瞬时故障) 均视为可恢复错误
     const statusCode = err.statusCode || err.response?.statusCode;
     if (typeof statusCode === 'number') {
+        if (statusCode === 567) {
+            return true; // 非标风控状态码，立即失败
+        }
         if ([401, 403, 404, 410].includes(statusCode)) {
             return true;
         }
@@ -178,6 +181,12 @@ async function probeUrl(url, headers, maxRetries = 5, deadline, agents = null, s
             const { statusCode, headers: resHeaders } = response;
 
             // 遇到明确不可恢复的状态码立即退出
+            if (statusCode === 567) {
+                const fatalErr = new Error('下载失败：HTTP 567（触发风控，已停止重试）');
+                fatalErr.statusCode = statusCode;
+                fatalErr.unrecoverable = true;
+                throw fatalErr;
+            }
             if ([401, 403, 404, 410].includes(statusCode)) {
                 const fatalErr = new Error(`链接不可用：HTTP ${statusCode}`);
                 fatalErr.statusCode = statusCode;
@@ -384,7 +393,10 @@ async function downloadSingleStream(url, destPath, tempPath, initialTotalLength,
                     }
 
                     if (![200, 206].includes(statusCode)) {
-                        const httpError = new Error(`下载失败：HTTP ${statusCode}`);
+                        const isRiskControl = statusCode === 567;
+                        const httpError = new Error(isRiskControl
+                            ? '下载失败：HTTP 567（触发风控，已停止重试）'
+                            : `下载失败：HTTP ${statusCode}`);
                         httpError.statusCode = statusCode;
                         httpError.unrecoverable = isUnrecoverableError(httpError);
                         downloadStream.resume();
@@ -1201,7 +1213,10 @@ class StreamDownload {
                 }
 
                 if (statusCode !== 206) {
-                    const httpErr = new Error(`分片下载响应异常: HTTP ${statusCode}`);
+                    const isRiskControl = statusCode === 567;
+                    const httpErr = new Error(isRiskControl
+                        ? '下载失败：HTTP 567（触发风控，已停止重试）'
+                        : `分片下载响应异常: HTTP ${statusCode}`);
                     httpErr.statusCode = statusCode;
                     httpErr.unrecoverable = isUnrecoverableError(httpErr);
                     finish(httpErr);

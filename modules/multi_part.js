@@ -1,4 +1,5 @@
 const got = require('got');
+const { buildPageHeaders } = require('./http_headers');
 
 const BVID = /^BV[0-9A-Za-z]{10}$/;
 const LINK_HOSTS = new Set(['b23.tv', 'www.bilibili.com', 'm.bilibili.com', 'bilibili.com']);
@@ -25,7 +26,7 @@ async function resolveBvid(input) {
             throwHttpErrors: false,
             timeout: 10000,
             retry: 0,
-            headers: { 'User-Agent': 'Mozilla/5.0' },
+            headers: buildPageHeaders(),
         });
         if (response.statusCode < 300 || response.statusCode >= 400 || !response.headers.location) {
             throw new Error('无法解析 B站短链接');

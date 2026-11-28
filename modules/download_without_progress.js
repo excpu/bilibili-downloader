@@ -8,20 +8,18 @@ const zlib = require('zlib'); // 引入 zlib
 const { PassThrough } = require('stream'); // 引入 PassThrough
 
 const Auth = require('../modules/auth');
+const { buildApiHeaders } = require('./http_headers');
 const auth = new Auth();
 
 async function downloadFile(url, outputPath, credential = true, http2Enable = true) {
-    const headers = {
-        'Referer': 'https://www.bilibili.com/',
-        'Origin': 'https://www.bilibili.com',
-        'Accept': '*/*',
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0',
-        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8'
-    };
-
-    if (credential) {
-        headers['Cookie'] = auth.getConstructedCookie();
-    }
+    // 附带 Cookie 时为同站 API（如传统弹幕），不附带时为跨站静态资源（如封面图）
+    const headers = buildApiHeaders({
+        accept: '*/*',
+        secFetchSite: credential ? 'same-site' : 'cross-site',
+        cookie: credential ? auth.getConstructedCookie() : '',
+        // 手动解压仅支持 gzip / br / deflate，避免服务端返回 zstd
+        extra: { 'Accept-Encoding': 'gzip, deflate, br' },
+    });
 
     try {
         //设置 decompress: false，防止 got 内部自动解压抛错

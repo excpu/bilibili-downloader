@@ -36,6 +36,7 @@ function setup(request, getTicket = async () => 'ticket') {
             if (name === 'got') return got;
             if (name === './bilibili_ticket') return { getBiliTicket: getTicket };
             if (name === './buvid3_4_nut') return { refreshBuvidCredentials: async () => ({}) };
+            if (name === './http_headers') return require('../modules/http_headers');
             return require(name);
         }
     };

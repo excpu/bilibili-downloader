@@ -4,6 +4,7 @@ const Auth = require('../modules/auth');
 
 const { encWbi, getWbiKeys } = require('../modules/wbi');
 const { requestWithVVoucher, withGaiaVtoken, withGaiaCookie } = require('../modules/gaia_vgate');
+const { buildApiHeaders } = require('../modules/http_headers');
 
 const got = require('got');
 
@@ -38,12 +39,9 @@ module.exports = function registerInformationIpc(mainWindow) {
             try {
                 const result = await got(url, {
                     method: 'GET',
-                    headers: {
-                        'Referer': 'https://www.bilibili.com/',
-                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0',
-                        'Accept': 'application/json',
-                        'Cookie': credentialCookie // 登录验证
-                    },
+                    headers: buildApiHeaders({
+                        cookie: credentialCookie // 登录验证
+                    }),
                     responseType: 'json',
                     http2: true
                 });
@@ -81,12 +79,9 @@ module.exports = function registerInformationIpc(mainWindow) {
             return { success: false, message: '用户未登录或用户 ID 无效' };
         }
 
-        const headers = {
-            'Referer': 'https://www.bilibili.com/',
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0',
-            'Accept': 'application/json',
-            'Cookie': auth.getConstructedCookie()
-        };
+        const headers = buildApiHeaders({
+            cookie: auth.getConstructedCookie()
+        });
         const requestStats = async (url) => {
             const response = await got(url, { headers, responseType: 'json', http2: true });
             if (response.body.code !== 0 || !response.body.data) {
@@ -114,11 +109,7 @@ module.exports = function registerInformationIpc(mainWindow) {
         try {
             const url = `https://passport.bilibili.com/x/passport-login/web/qrcode/generate`;
             const response = await got(url, {
-                headers: {
-                    'Referer': 'https://www.bilibili.com/', // 伪造 B站 Referer
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0', // 防止被屏蔽
-                    'Accept': 'application/json' // 明确表明要 JSON
-                },
+                headers: buildApiHeaders(),
                 responseType: 'json',
                 http2: true
             });
@@ -140,11 +131,7 @@ module.exports = function registerInformationIpc(mainWindow) {
         try {
             const url = `https://passport.bilibili.com/x/passport-login/web/qrcode/poll?qrcode_key=${oauthKey}`;
             const response = await got(url, {
-                headers: {
-                    'Referer': 'https://www.bilibili.com/', // 伪造 B站 Referer
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0', // 防止被屏蔽
-                    'Accept': 'application/json' // 明确表明要 JSON
-                },
+                headers: buildApiHeaders(),
                 responseType: 'json',
                 http2: true
             });
@@ -188,12 +175,10 @@ module.exports = function registerInformationIpc(mainWindow) {
             const response = await requestWithVVoucher((gaiaVtoken) => {
                 const wbiQuery = encWbi(withGaiaVtoken(params, gaiaVtoken), wbiKeys.img_key, wbiKeys.sub_key);
                 return got(`https://api.bilibili.com/x/web-interface/wbi/view?${wbiQuery}`, {
-                    headers: {
-                        'Referer': 'https://www.bilibili.com/',
-                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0',
-                        'Accept': 'application/json',
-                        'Cookie': withGaiaCookie(credentialCookie, gaiaVtoken) // 登录验证
-                    },
+                    headers: buildApiHeaders({
+                        bvid,
+                        cookie: withGaiaCookie(credentialCookie, gaiaVtoken) // 登录验证
+                    }),
                     responseType: 'json',
                     http2: true
                 });
@@ -228,15 +213,10 @@ module.exports = function registerInformationIpc(mainWindow) {
             const response = await requestWithVVoucher((gaiaVtoken) => {
                 const wbiQuery = encWbi(withGaiaVtoken(params, gaiaVtoken), wbiKeys.img_key, wbiKeys.sub_key);
                 return got(`https://api.bilibili.com/x/player/wbi/playurl?${wbiQuery}`, {
-                    headers: {
-                        'Referer': `https://www.bilibili.com/video/${bvid}/`,
-                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.1',
-                        'Accept': 'application/json',
-                        'Accept-Language': 'zh-CN,zh;q=0.8,zh-TW;q=0.7,zh-HK;q=0.5,en-US;q=0.3,en;q=0.2',
-                        'Cache-Control': 'no-cache',
-                        'Origin': 'https://www.bilibili.com',
-                        'Cookie': withGaiaCookie(credentialCookie, gaiaVtoken) // 登录验证
-                    },
+                    headers: buildApiHeaders({
+                        bvid,
+                        cookie: withGaiaCookie(credentialCookie, gaiaVtoken) // 登录验证
+                    }),
                     responseType: 'json',
                     http2: true
                 });
@@ -279,12 +259,9 @@ module.exports = function registerInformationIpc(mainWindow) {
                 const response = await requestWithVVoucher((gaiaVtoken) => {
                     const wbiQuery = encWbi(withGaiaVtoken(params, gaiaVtoken), wbiKeys.img_key, wbiKeys.sub_key);
                     return got(`https://api.bilibili.com/x/polymer/web-space/seasons_archives_list?${wbiQuery}`, {
-                        headers: {
-                            'Referer': `https://www.bilibili.com/`,
-                            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0',
-                            'Accept': 'application/json',
-                            'Cookie': withGaiaCookie(credentialCookie, gaiaVtoken) // 登录验证
-                        },
+                        headers: buildApiHeaders({
+                            cookie: withGaiaCookie(credentialCookie, gaiaVtoken) // 登录验证
+                        }),
                         responseType: 'json',
                         http2: true
                     });
@@ -419,15 +396,10 @@ module.exports = function registerInformationIpc(mainWindow) {
             const response = await requestWithVVoucher((gaiaVtoken) => {
                 const wbiQuery = encWbi(withGaiaVtoken(params, gaiaVtoken), wbiKeys.img_key, wbiKeys.sub_key);
                 return got.get(`${url}?${wbiQuery}`, {
-                    headers: {
-                        'Referer': `https://www.bilibili.com/video/${bvid}/`,
-                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.1',
-                        'Accept': 'application/json',
-                        'Accept-Language': 'zh-CN,zh;q=0.8,zh-TW;q=0.7,zh-HK;q=0.5,en-US;q=0.3,en;q=0.2',
-                        'Cache-Control': 'no-cache',
-                        'Origin': 'https://www.bilibili.com',
-                        'Cookie': withGaiaCookie(credentialCookie, gaiaVtoken) // 登录验证
-                    },
+                    headers: buildApiHeaders({
+                        bvid,
+                        cookie: withGaiaCookie(credentialCookie, gaiaVtoken) // 登录验证
+                    }),
                     responseType: 'json',
                     http2: true
                 });

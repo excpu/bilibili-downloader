@@ -7,6 +7,7 @@ const auth = new Auth();
 
 // WBI 相关
 const { encWbi, getWbiKeys } = require('./wbi');
+const { buildApiHeaders } = require('./http_headers');
 
 /**
  * 延迟函数
@@ -68,12 +69,10 @@ async function fetchAllVideoDanmaku(cid, duration) {
 
             // 3. 发送请求
             const response = await got(`https://api.bilibili.com/x/v2/dm/wbi/web/seg.so?${wbiQuery}`, {
-                headers: {
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-                    'Referer': 'https://www.bilibili.com',
-                    'Cookie': credentialCookie,
-                    'Origin': 'https://www.bilibili.com'
-                },
+                headers: buildApiHeaders({
+                    accept: '*/*',
+                    cookie: credentialCookie,
+                }),
                 responseType: 'buffer',
                 http2: true
             });

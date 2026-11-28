@@ -2,11 +2,11 @@
 // 流程与接口参考 bilibili-API-collect：docs/misc/sign/v_voucher.md
 const got = require('got');
 const Auth = require('./auth');
+const { buildApiHeaders } = require('./http_headers');
 
 const REGISTER_URL = 'https://api.bilibili.com/x/gaia-vgate/v1/register';
 const VALIDATE_URL = 'https://api.bilibili.com/x/gaia-vgate/v1/validate';
 const VOUCHER_HEADER = 'x-bili-gaia-vvoucher';
-const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0';
 const VALIDATE_ERRORS = {
     [-111]: 'csrf 校验失败',
     100003: '验证码已过期',
@@ -82,12 +82,9 @@ async function postGaia(url, form) {
     const current = getAuth();
     const csrf = current.load()?.bili_jct;
     const response = await got.post(url, {
-        headers: {
-            'Referer': 'https://www.bilibili.com/',
-            'User-Agent': USER_AGENT,
-            'Accept': 'application/json',
-            'Cookie': current.getConstructedCookie(),
-        },
+        headers: buildApiHeaders({
+            cookie: current.getConstructedCookie(),
+        }),
         form: isNonEmptyString(csrf) && csrf !== 'undefined' ? { ...form, csrf } : form,
         responseType: 'json',
         http2: true,

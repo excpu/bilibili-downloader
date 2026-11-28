@@ -5,6 +5,7 @@ const got = require('got');
 const crypto = require('crypto');
 const { getBiliTicket } = require('./bilibili_ticket');
 const { refreshBuvidCredentials } = require('./buvid3_4_nut');
+const { BILIBILI_REFERER, buildApiHeaders, buildPageHeaders } = require('./http_headers');
 
 const BUVID_REFRESH_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
 const COOKIE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -130,11 +131,8 @@ class Auth {
     }
 
     async refreshLoginCookie(initial) {
-        const headers = {
-            Referer: 'https://www.bilibili.com/',
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0',
-            Cookie: `SESSDATA=${initial.SESSDATA}; bili_jct=${initial.bili_jct}`
-        };
+        const initialCookie = `SESSDATA=${initial.SESSDATA}; bili_jct=${initial.bili_jct}`;
+        const headers = buildApiHeaders({ cookie: initialCookie });
         const options = { headers, responseType: 'json', http2: true, retry: 0, timeout: { request: 10000 } };
         const isCurrent = (current, expected) => current?.loginStatus
             && current.SESSDATA === expected.SESSDATA
@@ -143,7 +141,7 @@ class Auth {
         const confirm = async (current) => {
             const response = await got.post('https://passport.bilibili.com/x/passport-login/web/confirm/refresh', {
                 ...options,
-                headers: { ...headers, Cookie: `SESSDATA=${current.SESSDATA}; bili_jct=${current.bili_jct}` },
+                headers: buildApiHeaders({ cookie: `SESSDATA=${current.SESSDATA}; bili_jct=${current.bili_jct}` }),
                 form: { csrf: current.bili_jct, refresh_token: current.pendingRefreshToken }
             });
             requireApiSuccess(response.body, '确认 Cookie 刷新失败');
@@ -179,7 +177,9 @@ class Auth {
             key: COOKIE_PUBLIC_KEY, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256'
         }, Buffer.from(`refresh_${timestamp}`)).toString('hex');
         const correspond = await got(`https://www.bilibili.com/correspond/1/${correspondPath}`, {
-            ...options, responseType: 'text'
+            ...options,
+            headers: buildPageHeaders({ referer: BILIBILI_REFERER, secFetchSite: 'same-origin', cookie: initialCookie }),
+            responseType: 'text'
         });
         const match = /<div\b[^>]*\bid\s*=\s*["']1-name["'][^>]*>\s*([a-zA-Z0-9]+)\s*<\/div\s*>/i.exec(correspond.body);
         if (!match) throw new Error('获取 refresh_csrf 失败');
@@ -285,11 +285,9 @@ class Auth {
         }
         try {
             const response = await got.post('https://passport.bilibili.com/login/exit/v2', {
-                headers: {
-                    'Referer': 'https://www.bilibili.com/',
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0',
-                    'Cookie': this.getConstructedCookie()
-                },
+                headers: buildApiHeaders({
+                    cookie: this.getConstructedCookie()
+                }),
                 form: {
                     biliCSRF: data.bili_jct,
                     gourl: 'https://www.bilibili.com'

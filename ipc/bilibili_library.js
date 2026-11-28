@@ -4,17 +4,9 @@ const got = require('got');
 const Auth = require('../modules/auth');
 const { encWbi, getWbiKeys } = require('../modules/wbi');
 const { requestWithVVoucher, withGaiaVtoken, withGaiaUrl, withGaiaCookie } = require('../modules/gaia_vgate');
+const { buildApiHeaders } = require('../modules/http_headers');
 
 const auth = new Auth();
-
-const API_HEADERS = {
-    'Referer': 'https://www.bilibili.com/',
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.1',
-    'Accept': 'application/json',
-    'Accept-Language': 'zh-CN,zh;q=0.8,zh-TW;q=0.7,zh-HK;q=0.5,en-US;q=0.3,en;q=0.2',
-    'Cache-Control': 'no-cache',
-    'Origin': 'https://www.bilibili.com',
-};
 
 // url 为字符串时直接追加 gaia_vtoken；WBI 接口需传入 (gaiaVtoken) => url，以便带上该参数重新签名
 async function libraryGet(url) {
@@ -23,10 +15,9 @@ async function libraryGet(url) {
     const buildUrl = typeof url === 'function' ? url : (gaiaVtoken) => withGaiaUrl(url, gaiaVtoken);
     const response = await requestWithVVoucher((gaiaVtoken) => got(buildUrl(gaiaVtoken), {
         method: 'GET',
-        headers: {
-            ...API_HEADERS,
-            'Cookie': withGaiaCookie(cookie, gaiaVtoken)
-        },
+        headers: buildApiHeaders({
+            cookie: withGaiaCookie(cookie, gaiaVtoken),
+        }),
         responseType: 'json',
         http2: true
     }));

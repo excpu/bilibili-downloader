@@ -10,19 +10,13 @@ const Auth = require('../modules/auth');
 const { encWbi, getWbiKeys } = require('../modules/wbi');
 const { requestWithVVoucher, withGaiaVtoken, withGaiaCookie } = require('../modules/gaia_vgate');
 const { applyCdnHost } = require('../modules/cdn_source');
+const { BROWSER_UA, buildApiHeaders, buildCdnHeaders } = require('../modules/http_headers');
 const Setting = require('../modules/config_setting');
 
 const auth = new Auth();
 // 预览与下载共用同一份配置文件：这里只读取播放 CDN 与预览多线程开关
 const setting = new Setting();
 setting.load();
-
-const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0';
-
-const COMMON_HEADERS = {
-    'User-Agent': BROWSER_UA,
-    'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-};
 
 const QUALITY_MAP = {
     127: '8K 超高清',
@@ -317,12 +311,8 @@ function ensureProxyServer() {
                 return;
             }
 
-            const baseHeaders = {
-                'Referer': bvid ? `https://www.bilibili.com/video/${bvid}/` : 'https://www.bilibili.com/',
-                'User-Agent': BROWSER_UA,
-                'Origin': 'https://www.bilibili.com',
-                'Cookie': auth.getConstructedCookie(),
-            };
+            // 真实浏览器跨域请求 CDN 不携带 bilibili.com 的 Cookie，避免触发风控或向自定义 CDN 泄露登录凭据
+            const baseHeaders = buildCdnHeaders(bvid);
 
             // 每次请求都读取最新设置：播放 CDN 与预览多线程开关改完即生效，无需重启预览
             const playUrl = applyCdnHost(targetUrl, setting.getPlayCdnHost());
@@ -457,16 +447,10 @@ async function fetchPreviewDashStreams(bvid, cid) {
     const response = await requestWithVVoucher((gaiaVtoken) => {
         const wbiQuery = encWbi(withGaiaVtoken(params, gaiaVtoken), wbiKeys.img_key, wbiKeys.sub_key);
         return got(`https://api.bilibili.com/x/player/wbi/playurl?${wbiQuery}`, {
-            headers: {
-                ...COMMON_HEADERS,
-                'Referer': `https://www.bilibili.com/video/${bvid}/`,
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.1',
-                'Accept': 'application/json',
-                'Accept-Language': 'zh-CN,zh;q=0.8,zh-TW;q=0.7,zh-HK;q=0.5,en-US;q=0.3,en;q=0.2',
-                'Cache-Control': 'no-cache',
-                'Origin': 'https://www.bilibili.com',
-                'Cookie': withGaiaCookie(cookie, gaiaVtoken),
-            },
+            headers: buildApiHeaders({
+                bvid,
+                cookie: withGaiaCookie(cookie, gaiaVtoken),
+            }),
             responseType: 'json',
             http2: true,
         });
@@ -569,13 +553,12 @@ function formatDashForPreview(dash, preferred = {}) {
 async function fetchPreviewDanmuXml(cid) {
     const url = `https://api.bilibili.com/x/v1/dm/list.so?oid=${cid}`;
     const stream = got.stream(url, {
-        headers: {
-            ...COMMON_HEADERS,
-            'Referer': 'https://www.bilibili.com/',
-            'Origin': 'https://www.bilibili.com',
-            'Accept': '*/*',
-            'Cookie': auth.getConstructedCookie(),
-        },
+        headers: buildApiHeaders({
+            accept: '*/*',
+            cookie: auth.getConstructedCookie(),
+            // 手动解压仅支持 gzip / br / deflate
+            extra: { 'Accept-Encoding': 'gzip, deflate, br' },
+        }),
         http2: true,
         retry: 0,
         decompress: false, // 禁用自动解压，手动接管

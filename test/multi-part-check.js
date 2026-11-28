@@ -16,7 +16,12 @@ test('解析 BV 号和 B站链接，并拒绝非 B站地址', async () => {
 test('短链接只跟随 B站域名并限制重定向', async () => {
     const source = fs.readFileSync(path.join(__dirname, '..', 'modules', 'multi_part.js'), 'utf8');
     let response = { statusCode: 302, headers: { location: 'https://www.bilibili.com/video/BV1xx411c7mD' } };
-    const sandbox = { module: { exports: {} }, require: () => async () => response, URL, Set };
+    const sandbox = {
+        module: { exports: {} },
+        require: (name) => (name === './http_headers' ? require('../modules/http_headers') : async () => response),
+        URL,
+        Set,
+    };
     vm.runInNewContext(source, sandbox);
     const resolve = sandbox.module.exports.resolveBvid;
     assert.equal(await resolve('https://b23.tv/example'), 'BV1xx411c7mD');

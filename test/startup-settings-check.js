@@ -128,6 +128,7 @@ function startupHarness(hasLock) {
                 windowChromeOptions: () => ({}), registerThemeAwareWindow() {},
             };
             if (name === './modules/config_setting') return class { getTheme() { return 'system'; } };
+            if (name === './modules/http_headers') return require('../modules/http_headers');
             return require(name);
         },
     };

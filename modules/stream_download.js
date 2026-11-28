@@ -135,6 +135,7 @@ async function downloadFileWithGot(url, destPath, headers, onProgress, maxRetrie
                     followRedirect: true,
                     maxRedirects: 5,
                     http2: true,
+                    decompress: false,
                     throwHttpErrors: false,
                     retry: {
                         limit: 0

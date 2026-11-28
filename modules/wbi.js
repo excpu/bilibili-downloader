@@ -4,6 +4,7 @@
 const md5 = require('md5');
 
 const Auth = require('./auth');
+const { buildApiHeaders } = require('./http_headers');
 const auth = new Auth();
 
 const mixinKeyEncTab = [
@@ -49,12 +50,9 @@ async function getWbiKeys(signal) {
     try {
         const res = await fetch('https://api.bilibili.com/x/web-interface/nav', {
             signal: signal || timeoutController?.signal,
-            headers: {
-                'Referer': 'https://www.bilibili.com/',
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0',
-                'Accept': 'application/json',
-                'Cookie': credentialCookie // 登录验证
-            }
+            headers: buildApiHeaders({
+                cookie: credentialCookie // 登录验证
+            })
         });
         if (!res.ok) {
             throw new Error(`获取 WBI 密钥失败 (HTTP ${res.status})`);

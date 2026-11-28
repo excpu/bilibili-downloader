@@ -26,6 +26,7 @@ function loadGaia({ register, validate } = {}) {
     const requireStub = (name) => {
         if (name === 'got') return got;
         if (name === './auth') return Auth;
+        if (name === './http_headers') return require('../modules/http_headers');
         throw new Error(`unexpected module ${name}`);
     };
     const context = { require: requireStub, module: { exports: {} }, URL };
@@ -201,6 +202,7 @@ function loadCaptchaIpc() {
         if (name === 'path') return path;
         if (name === '../modules/theme') return { windowChromeOptions: () => ({}), registerThemeAwareWindow() {} };
         if (name === '../modules/gaia_vgate') return { setCaptchaPrompt: (fn) => { prompt = fn; } };
+        if (name === '../modules/http_headers') return require('../modules/http_headers');
         throw new Error(`unexpected module ${name}`);
     };
     const context = { require: requireStub, module: { exports: {} }, __dirname: path.join(__dirname, '..', 'ipc') };

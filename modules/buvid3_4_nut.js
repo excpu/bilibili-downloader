@@ -1,13 +1,9 @@
 // 用于获取 Bilibili 的 buvid3 / buvid4 / b_nut，减少风控概率
 // 参考: https://github.com/BACNext/bilibili-API-collect-backup/blob/master/docs/misc/buvid3_4.md
 const got = require('got');
+const { buildApiHeaders, buildPageHeaders } = require('./http_headers');
 
 const REQUEST_TIMEOUT = 8000;
-
-const DEFAULT_HEADERS = {
-    Referer: 'https://www.bilibili.com/',
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36'
-};
 
 function extractCookieValue(setCookieHeaders, key) {
     if (!Array.isArray(setCookieHeaders) || setCookieHeaders.length === 0) {
@@ -36,7 +32,7 @@ function extractCookieValue(setCookieHeaders, key) {
 async function getBuvid3FromWebFrontend() {
     const response = await got('https://api.bilibili.com/x/web-frontend/getbuvid', {
         method: 'GET',
-        headers: DEFAULT_HEADERS,
+        headers: buildApiHeaders(),
         responseType: 'json',
         http2: true,
         timeout: { request: REQUEST_TIMEOUT }
@@ -53,7 +49,7 @@ async function getBuvid3FromWebFrontend() {
 async function getBuvid34FromSpi() {
     const response = await got('https://api.bilibili.com/x/frontend/finger/spi', {
         method: 'GET',
-        headers: DEFAULT_HEADERS,
+        headers: buildApiHeaders(),
         responseType: 'json',
         http2: true,
         timeout: { request: REQUEST_TIMEOUT }
@@ -69,10 +65,11 @@ async function getBuvid34FromSpi() {
 
 async function getBuvid3AndNutFromHomepageHeaders() {
     let response;
+    const pageHeaders = buildPageHeaders();
     try {
         response = await got('https://www.bilibili.com/', {
             method: 'HEAD',
-            headers: DEFAULT_HEADERS,
+            headers: pageHeaders,
             throwHttpErrors: false,
             http2: true,
             timeout: { request: REQUEST_TIMEOUT }
@@ -80,7 +77,7 @@ async function getBuvid3AndNutFromHomepageHeaders() {
     } catch (error) {
         response = await got('https://www.bilibili.com/', {
             method: 'GET',
-            headers: DEFAULT_HEADERS,
+            headers: pageHeaders,
             throwHttpErrors: false,
             http2: true,
             timeout: { request: REQUEST_TIMEOUT }

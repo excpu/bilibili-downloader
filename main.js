@@ -16,6 +16,7 @@ function startPrimaryInstance() {
     const { initObsServer, stopObsServer } = require('./ipc/danmakuji');
     const theme = require('./modules/theme');
     const Setting = require('./modules/config_setting');
+    const { BROWSER_UA } = require('./modules/http_headers');
     let mainWindow = null;
 
     app.on('second-instance', () => {
@@ -64,7 +65,7 @@ function startPrimaryInstance() {
         theme.registerThemeAwareWindow(win, themeOptions);
         win.setMenuBarVisibility(false);
         // 设置用户代理以防止头像屏蔽
-        win.webContents.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0');
+        win.webContents.setUserAgent(BROWSER_UA);
         win.loadFile('./web/index.html');
         // 开发环境打开检查器
         if (!app.isPackaged) {

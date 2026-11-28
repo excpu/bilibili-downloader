@@ -6,6 +6,7 @@ const { encWbi, getWbiKeys } = require('../modules/wbi');
 const { requestWithVVoucher, withGaiaVtoken, withGaiaCookie } = require('../modules/gaia_vgate');
 const { sanitizePath } = require('../modules/sanitize_path'); // 引入路径安全函数
 const { applyCdnHost: applyDownloadCdnHost } = require('../modules/cdn_source');
+const { buildApiHeaders, buildCdnHeaders } = require('../modules/http_headers');
 const { downloadFileWithGot } = require('../modules/stream_download');
 const { downloadFileWithGotMulti } = require('../modules/multi_thread_stream_download');
 const { createCancelError, isCancelError } = require('../modules/download_cancel');
@@ -136,7 +137,12 @@ module.exports = function registerDownloadIpc(mainWindow) {
                 return { success: false, message: '字幕下载地址协议无效' };
             }
 
-            const response = await fetch(parsedUrl);
+            const response = await fetch(parsedUrl, {
+                headers: buildApiHeaders({
+                    bvid: payload?.bvid,
+                    secFetchSite: 'cross-site',
+                }),
+            });
             if (!response.ok) {
                 return { success: false, message: `字幕请求失败：HTTP ${response.status}` };
             }
@@ -242,13 +248,7 @@ module.exports = function registerDownloadIpc(mainWindow) {
                 }
             };
 
-            const downloadHeaders = {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0',
-                'Referer': 'https://www.bilibili.com/',
-                'Origin': 'https://www.bilibili.com',
-                'Accept': '*/*',
-                'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-            };
+            const downloadHeaders = buildCdnHeaders(bvid);
 
             const downloadFunc = getDownloadFunction(engine);
             let videoStream;
@@ -530,16 +530,10 @@ module.exports = function registerDownloadIpc(mainWindow) {
                 const wbiQuery = encWbi(withGaiaVtoken(params, gaiaVtoken), wbiKeys.img_key, wbiKeys.sub_key);
                 const res = await fetch(`https://api.bilibili.com/x/player/wbi/playurl?${wbiQuery}`, {
                     signal,
-                    headers: {
-                        'Referer': `https://www.bilibili.com/video/${bvid}/`,
-                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0',
-                        'Accept': 'application/json',
-                        "Connection": "keep-alive",
-                        'Accept-Language': 'zh-CN,zh;q=0.8,zh-TW;q=0.7,zh-HK;q=0.5,en-US;q=0.3,en;q=0.2',
-                        'Cache-Control': 'no-cache',
-                        'Origin': 'https://www.bilibili.com',
-                        'Cookie': withGaiaCookie(credentialCookie, gaiaVtoken)
-                    }
+                    headers: buildApiHeaders({
+                        bvid,
+                        cookie: withGaiaCookie(credentialCookie, gaiaVtoken)
+                    })
                 });
                 return { ok: res.ok, headers: res.headers, body: res.ok ? await res.json() : null };
             }, { signal });

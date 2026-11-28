@@ -166,6 +166,7 @@ async function probeUrl(url, headers, maxRetries = 5, deadline, agents = null, s
                 },
                 agent: agents || undefined,
                 http2: false,
+                decompress: false,
                 timeout: {
                     lookup: 10000,
                     connect: CONNECT_TIMEOUT_MS,
@@ -351,6 +352,7 @@ async function downloadSingleStream(url, destPath, tempPath, initialTotalLength,
                     headers: reqHeaders,
                     agent: agents || undefined,
                     http2: false,
+                    decompress: false,
                     timeout: {
                         lookup: 10000,
                         connect: CONNECT_TIMEOUT_MS,
@@ -1175,6 +1177,7 @@ class StreamDownload {
                     headers: reqHeaders,
                     agent: context.agents || undefined,
                     http2: false,
+                    decompress: false,
                     timeout: {
                         lookup: 10000,
                         connect: connectTimeout,

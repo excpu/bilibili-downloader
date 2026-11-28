@@ -3,12 +3,12 @@ const { BrowserWindow, ipcMain } = require('electron');
 const path = require('path');
 const theme = require('../modules/theme');
 const { setCaptchaPrompt } = require('../modules/gaia_vgate');
+const { BROWSER_UA } = require('../modules/http_headers');
 
 const CAPTCHA_THEME = {
     height: 40,
     background: { light: '#f6f7fb', dark: '#141414' },
 };
-const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0';
 const MAX_RESULT_LENGTH = 256;
 
 let current = null;
@@ -64,7 +64,7 @@ function openCaptchaWindow(parent, challenge) {
         // 页面会加载极验的远程脚本，禁止其跳转或打开新窗口
         win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
         win.webContents.on('will-navigate', (event) => event.preventDefault());
-        win.webContents.setUserAgent(USER_AGENT);
+        win.webContents.setUserAgent(BROWSER_UA);
         win.once('ready-to-show', () => {
             if (hasParent && parent.isMinimized()) parent.restore();
             win.show();

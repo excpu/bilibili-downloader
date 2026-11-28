@@ -443,6 +443,7 @@ test('播放接口只将状态 1 当作直播流', async () => {
         if (name === 'got') return async () => ({ body: { code: 0, data: { live_status: liveStatus, playurl_info: { playurl } } } });
         if (name === './auth') return class { async ensureBuvidCredentials() {} getConstructedCookie() { return ''; } };
         if (name === './wbi' || name === './live_danmaku_protocol') return {};
+        if (name === './http_headers') return require(path.join(root, 'modules', 'http_headers.js'));
         throw new Error(`unexpected module ${name}`);
     };
     const context = vm.createContext({ require: requireStub, module: { exports: {} }, console });
@@ -965,6 +966,9 @@ function loadBilibiliLive({ gotImpl, authData = {}, wbiResult = { img_key: 'a', 
         }
         if (name === './live_danmaku_protocol') {
             return require(path.join(root, 'modules', 'live_danmaku_protocol.js'));
+        }
+        if (name === './http_headers') {
+            return require(path.join(root, 'modules', 'http_headers.js'));
         }
         throw new Error(`unexpected module ${name}`);
     };

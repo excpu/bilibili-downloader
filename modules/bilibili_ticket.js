@@ -1,6 +1,7 @@
 // 代码来自
 // https://github.com/SocialSisterYi/bilibili-API-collect/blob/master/docs/misc/sign/bili_ticket.md
 const crypto = require('crypto');
+const { buildApiHeaders } = require('./http_headers');
 
 /**
  * Generate HMAC-SHA256 signature
@@ -31,9 +32,7 @@ async function getBiliTicket(csrf) {
     });
     const response = await fetch(`${url}?${params.toString()}`, {
         method: 'POST',
-        headers: {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0'
-        }
+        headers: buildApiHeaders()
     });
     if (!response.ok) {
         throw new Error(`HTTP error! status: ${response.status}`);

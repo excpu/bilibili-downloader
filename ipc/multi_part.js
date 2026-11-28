@@ -4,6 +4,7 @@ const Auth = require('../modules/auth');
 const { encWbi, getWbiKeys } = require('../modules/wbi');
 const { requestWithVVoucher, withGaiaVtoken, withGaiaCookie } = require('../modules/gaia_vgate');
 const { resolveBvid, buildTimeline } = require('../modules/multi_part');
+const { buildApiHeaders } = require('../modules/http_headers');
 
 const auth = new Auth();
 
@@ -18,11 +19,10 @@ module.exports = function registerMultiPartIpc() {
             const response = await requestWithVVoucher((gaiaVtoken) => {
                 const query = encWbi(withGaiaVtoken(params, gaiaVtoken), keys.img_key, keys.sub_key);
                 return got(`https://api.bilibili.com/x/web-interface/wbi/view?${query}`, {
-                    headers: {
-                        'Referer': 'https://www.bilibili.com/',
-                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36',
-                        'Cookie': withGaiaCookie(cookie, gaiaVtoken),
-                    },
+                    headers: buildApiHeaders({
+                        bvid,
+                        cookie: withGaiaCookie(cookie, gaiaVtoken),
+                    }),
                     responseType: 'json',
                     http2: true,
                 });

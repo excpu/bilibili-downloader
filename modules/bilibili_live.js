@@ -3,6 +3,7 @@ const got = require('got');
 
 const Auth = require('./auth');
 const { encWbi, getWbiKeys } = require('./wbi');
+const { BROWSER_UA, LIVE_ORIGIN, LIVE_REFERER, buildApiHeaders } = require('./http_headers');
 const {
     decodeSocketData,
     decodeFrames,
@@ -12,8 +13,6 @@ const {
 
 const auth = new Auth();
 
-const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0';
-
 // 弹幕服务器心跳间隔，B 站要求约 30 秒，超过 60 秒未收到心跳会断开连接
 const HEARTBEAT_INTERVAL = 30 * 1000;
 const HEARTBEAT_TIMEOUT = 70 * 1000;
@@ -21,12 +20,6 @@ const HEARTBEAT_TIMEOUT = 70 * 1000;
 const AUTH_TIMEOUT = 8 * 1000;
 const CONNECT_TIMEOUT = 10 * 1000;
 const DEFAULT_FALLBACK_HOST = { host: 'broadcastlv.chat.bilibili.com', wss_port: 443 };
-
-const baseHeaders = {
-    'User-Agent': BROWSER_UA,
-    'Accept': 'application/json, text/plain, */*',
-    'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-};
 
 function formatRequestError(error, fallback) {
     if (!error) return fallback;
@@ -41,14 +34,13 @@ function formatRequestError(error, fallback) {
     return detail || fallback;
 }
 
-async function requestJson(url, { referer = 'https://live.bilibili.com/', cookie } = {}) {
+async function requestJson(url, { referer = LIVE_REFERER, cookie } = {}) {
     const res = await got(url, {
-        headers: {
-            ...baseHeaders,
-            'Referer': referer,
-            'Origin': 'https://live.bilibili.com',
-            ...(cookie ? { Cookie: cookie } : {}),
-        },
+        headers: buildApiHeaders({
+            origin: LIVE_ORIGIN,
+            referer,
+            cookie,
+        }),
         responseType: 'json',
         http2: true,
         retry: { limit: 1 },

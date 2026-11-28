@@ -7,19 +7,26 @@ const { pipeline } = require('stream/promises');
 const zlib = require('zlib'); // 引入 zlib
 const { PassThrough } = require('stream'); // 引入 PassThrough
 
-const Auth = require('../modules/auth');
+const Auth = require('./auth');
 const { buildApiHeaders } = require('./http_headers');
-const auth = new Auth();
 
-async function downloadFile(url, outputPath, credential = true, http2Enable = true) {
-    // 附带 Cookie 时为同站 API（如传统弹幕），不附带时为跨站静态资源（如封面图）
-    const headers = buildApiHeaders({
-        accept: '*/*',
-        secFetchSite: credential ? 'same-site' : 'cross-site',
-        cookie: credential ? auth.getConstructedCookie() : '',
-        // 手动解压仅支持 gzip / br / deflate，避免服务端返回 zstd
-        extra: { 'Accept-Encoding': 'gzip, deflate, br' },
-    });
+let defaultAuth = null;
+function getDefaultAuth() {
+    if (!defaultAuth) defaultAuth = new Auth();
+    return defaultAuth;
+}
+
+function createDownloadFile({ auth } = {}) {
+    return async function downloadFile(url, outputPath, credential = true, http2Enable = true) {
+        const currentAuth = credential ? (auth || getDefaultAuth()) : null;
+        // 附带 Cookie 时为同站 API（如传统弹幕），不附带时为跨站静态资源（如封面图）
+        const headers = buildApiHeaders({
+            accept: '*/*',
+            secFetchSite: credential ? 'same-site' : 'cross-site',
+            cookie: credential ? currentAuth.getConstructedCookie() : '',
+            // 手动解压仅支持 gzip / br / deflate，避免服务端返回 zstd
+            extra: { 'Accept-Encoding': 'gzip, deflate, br' },
+        });
 
     try {
         //设置 decompress: false，防止 got 内部自动解压抛错
@@ -83,7 +90,10 @@ async function downloadFile(url, outputPath, credential = true, http2Enable = tr
         console.error('❌ 写入文件或网络请求弹幕失败：', error);
         throw error;
     }
+    };
 }
+
+const downloadFile = createDownloadFile();
 
 function getHttpHostHeader(urlString) {
     try {
@@ -97,3 +107,4 @@ function getHttpHostHeader(urlString) {
 }
 
 module.exports = downloadFile;
+module.exports.createDownloadFile = createDownloadFile;

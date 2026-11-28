@@ -1,10 +1,10 @@
-const { app } = require('electron');
 const fs = require('fs');
 const path = require('path');
 
 const { DEFAULT_OPTIONS: DEFAULT_DANMAKU_ASS_OPTIONS } = require('./xml2ass');
 const { sanitizePath } = require('./sanitize_path');
 const { normalizeCdnHost } = require('./cdn_source');
+const { DEFAULT_MCP_PORT, validateAllowedDirCandidate, normalizeComparable } = require('./mcp_path_guard');
 
 const CONCURRENCY_VALUES = [1, 2, 4, 8, 16, 32, 64];
 const DEFAULT_CONCURRENCY = 2;
@@ -61,11 +61,23 @@ const DEFAULT_DANMAKUJI_OBS_SETTINGS = {
     displaySettings: null,
 };
 
+const DEFAULT_MCP_SETTINGS = {
+    port: DEFAULT_MCP_PORT,
+    autoStart: false,
+    allowedDirs: [],
+};
+
 // 配置文件保存在appData目录中的 config.json 不加密，和认证文件分开
 class Setting {
-    constructor() {
-        this.settingFilePath = path.join(app.getPath('userData'), 'config.json');
-        this.defaultDownloadPath = app.getPath('downloads');
+    constructor({ userDataDir, defaultDownloadPath, pathGuardOptions } = {}) {
+        if (!userDataDir || !defaultDownloadPath) {
+            const { app } = require('electron');
+            userDataDir = userDataDir || app.getPath('userData');
+            defaultDownloadPath = defaultDownloadPath || app.getPath('downloads');
+        }
+        this.settingFilePath = path.join(userDataDir, 'config.json');
+        this.defaultDownloadPath = defaultDownloadPath;
+        this.pathGuardOptions = pathGuardOptions || null;
         this.defaultData = {
             theme: 'system',  // 界面主题：system / light / dark
             modalMorphEnabled: DEFAULT_MODAL_MORPH_ENABLED, // 实验性：弹窗从触发按钮展开/收回的过渡动画
@@ -83,6 +95,7 @@ class Setting {
             subtitleSettings: DEFAULT_SUBTITLE_SETTINGS,
             danmakuSettings: DEFAULT_DANMAKU_SETTINGS,
             danmakujiObsSettings: DEFAULT_DANMAKUJI_OBS_SETTINGS,
+            mcpSettings: DEFAULT_MCP_SETTINGS,
         };
     }
 
@@ -554,6 +567,52 @@ class Setting {
         const current = this.normalizeDanmakujiObsSettings(data.danmakujiObsSettings);
         const next = this.normalizeDanmakujiObsSettings(patch, current);
         data.danmakujiObsSettings = next;
+        this.save(data);
+        return next;
+    }
+
+    normalizeMcpSettings(raw = {}, base = DEFAULT_MCP_SETTINGS) {
+        const source = raw && typeof raw === 'object' ? raw : {};
+        const rawPort = Number(source.port ?? base.port);
+        const port = Number.isInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535
+            ? rawPort
+            : DEFAULT_MCP_SETTINGS.port;
+        const autoStart = typeof source.autoStart === 'boolean'
+            ? source.autoStart
+            : base.autoStart === true;
+
+        const guardOptions = {
+            userDataDir: path.dirname(this.settingFilePath),
+            appDir: path.resolve(__dirname, '..'),
+            ...(this.pathGuardOptions || {}),
+        };
+        const rawDirs = Array.isArray(source.allowedDirs)
+            ? source.allowedDirs
+            : (Array.isArray(base.allowedDirs) ? base.allowedDirs : []);
+        const seen = new Set();
+        const allowedDirs = [];
+        for (const item of rawDirs) {
+            const check = validateAllowedDirCandidate(item, guardOptions);
+            if (!check.ok) continue;
+            const key = normalizeComparable(check.normalized, process.platform);
+            if (seen.has(key)) continue;
+            seen.add(key);
+            allowedDirs.push(check.normalized);
+        }
+
+        return { port, autoStart, allowedDirs };
+    }
+
+    getMcpSettings() {
+        const data = this.load() || {};
+        return this.normalizeMcpSettings(data.mcpSettings);
+    }
+
+    updateMcpSettings(patch = {}) {
+        const data = this.load() || {};
+        const current = this.normalizeMcpSettings(data.mcpSettings);
+        const next = this.normalizeMcpSettings(patch, current);
+        data.mcpSettings = next;
         this.save(data);
         return next;
     }

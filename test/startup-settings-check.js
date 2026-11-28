@@ -123,9 +123,19 @@ function startupHarness(hasLock) {
                 initObsServer: () => calls.push('obs'),
                 stopObsServer: () => calls.push('stop-obs'),
             };
+            if (name === './ipc/mcp') return {
+                initMcpServer: () => calls.push('mcp'),
+                stopMcpServer: () => calls.push('stop-mcp'),
+            };
             if (name === './modules/theme') return {
                 watchThemeChange() {}, applyThemePreference() {},
                 windowChromeOptions: () => ({}), registerThemeAwareWindow() {},
+            };
+            if (name === './modules/app_context') return {
+                createAppContext: () => {
+                    calls.push('app-context');
+                    return { setting: { getTheme: () => 'system' } };
+                },
             };
             if (name === './modules/config_setting') return class { getTheme() { return 'system'; } };
             if (name === './modules/http_headers') return require('../modules/http_headers');

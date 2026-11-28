@@ -2,7 +2,7 @@
 const { BrowserWindow, ipcMain } = require('electron');
 const path = require('path');
 const theme = require('../modules/theme');
-const { setCaptchaPrompt } = require('../modules/gaia_vgate');
+const defaultGaia = require('../modules/gaia_vgate');
 const { BROWSER_UA } = require('../modules/http_headers');
 
 const CAPTCHA_THEME = {
@@ -77,8 +77,9 @@ function openCaptchaWindow(parent, challenge) {
     });
 }
 
-module.exports = function registerGaiaCaptchaIpc(mainWindow) {
-    setCaptchaPrompt((challenge) => openCaptchaWindow(mainWindow, challenge));
+module.exports = function registerGaiaCaptchaIpc(mainWindow, context = {}) {
+    const gaia = context.gaia || defaultGaia;
+    gaia.setCaptchaPrompt((challenge) => openCaptchaWindow(mainWindow, challenge));
 
     ipcMain.handle('gaia-captcha:get-challenge', (event) => {
         const entry = senderEntry(event);

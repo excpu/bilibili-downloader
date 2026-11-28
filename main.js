@@ -38,10 +38,12 @@ function startPrimaryInstance() {
     const registerIpc = require('./ipc');
     const { hasActiveDownloads, pauseAllDownloads } = require('./ipc/download');
     const { initObsServer, stopObsServer } = require('./ipc/danmakuji');
+    const { initMcpServer, stopMcpServer } = require('./ipc/mcp');
     const theme = require('./modules/theme');
-    const Setting = require('./modules/config_setting');
+    const { createAppContext } = require('./modules/app_context');
     const { BROWSER_UA } = require('./modules/http_headers');
     let mainWindow = null;
+    let appContext = null;
 
     app.on('second-instance', () => {
         if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -64,8 +66,11 @@ function startPrimaryInstance() {
     function createWindow() {
         let allowClose = false;
         let isClosing = false;
+        if (!appContext) {
+            appContext = createAppContext();
+        }
         // 先按已保存的偏好确定主题，窗口才能用正确的底色和标题栏符号色创建
-        theme.applyThemePreference(new Setting().getTheme());
+        theme.applyThemePreference(appContext.setting.getTheme());
         const themeOptions = { height: 52 };
         const win = new BrowserWindow({
             width: 1000,
@@ -97,11 +102,15 @@ function startPrimaryInstance() {
         }
 
         // 注册 IPC 处理器
-        registerIpc(win);
-        initObsServer();
+        registerIpc(win, appContext);
+        initObsServer(appContext);
+        initMcpServer(appContext);
 
         win.on('close', (event) => {
-            if (allowClose || !hasActiveDownloads()) {
+            const hasActive = appContext?.downloadManager
+                ? appContext.downloadManager.hasActiveDownloads()
+                : hasActiveDownloads();
+            if (allowClose || !hasActive) {
                 return;
             }
 
@@ -122,7 +131,10 @@ function startPrimaryInstance() {
 
             if (response === 1) {
                 isClosing = true;
-                pauseAllDownloads().finally(() => {
+                const pauseAll = appContext?.downloadManager
+                    ? appContext.downloadManager.pauseAllDownloads()
+                    : pauseAllDownloads();
+                pauseAll.finally(() => {
                     allowClose = true;
                     isClosing = false;
                     if (!win.isDestroyed()) {
@@ -183,6 +195,7 @@ function startPrimaryInstance() {
 
     app.on('before-quit', () => {
         stopObsServer();
+        stopMcpServer();
     });
 
     // Referrer 防护，防止部分请求被拒绝

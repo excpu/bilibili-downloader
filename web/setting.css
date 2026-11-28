@@ -288,3 +288,95 @@
 #settingModelHeader {
     padding-bottom: 8px;
 }
+
+/* MCP 设置选项卡 */
+.mcp-status-card {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 14px;
+    margin-bottom: 14px;
+    border-radius: 10px;
+    background: var(--bg-light, rgba(0, 0, 0, 0.02));
+}
+
+.mcp-status-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.mcp-status-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--text-tertiary, rgba(0, 0, 0, 0.4));
+    flex-shrink: 0;
+}
+
+.mcp-status-dot.running {
+    background: var(--ok, #27ae60);
+}
+
+.mcp-status-text {
+    flex: 1;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+}
+
+.mcp-section-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 10px;
+}
+
+.mcp-section-header .setting-section-title {
+    margin-bottom: 0;
+}
+
+.mcp-allowed-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.mcp-allowed-empty {
+    padding: 12px 14px;
+    border-radius: 8px;
+    font-size: 12px;
+    color: var(--text-tertiary, rgba(0, 0, 0, 0.45));
+    background: var(--bg-light, rgba(0, 0, 0, 0.02));
+}
+
+.mcp-allowed-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 12px;
+    border-radius: 8px;
+    background: var(--bg-light, rgba(0, 0, 0, 0.02));
+}
+
+.mcp-allowed-path {
+    flex: 1;
+    min-width: 0;
+    font-size: 12px;
+    color: var(--text);
+    word-break: break-all;
+}
+
+.mcp-config-preview {
+    margin: 0;
+    padding: 12px 14px;
+    border-radius: 8px;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--text);
+    background: var(--bg-light, rgba(0, 0, 0, 0.03));
+    overflow-x: auto;
+    user-select: text;
+    -webkit-user-select: text;
+}

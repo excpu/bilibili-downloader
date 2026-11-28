@@ -7,16 +7,38 @@ const zlib = require('zlib');
 const { PassThrough } = require('stream');
 
 const Auth = require('../modules/auth');
-const { encWbi, getWbiKeys } = require('../modules/wbi');
-const { requestWithVVoucher, withGaiaVtoken, withGaiaCookie } = require('../modules/gaia_vgate');
+const defaultWbi = require('../modules/wbi');
+const defaultGaia = require('../modules/gaia_vgate');
+const { BiliApiClient } = require('../modules/bili_api');
 const { applyCdnHost } = require('../modules/cdn_source');
 const { BROWSER_UA, buildApiHeaders, buildCdnHeaders } = require('../modules/http_headers');
 const Setting = require('../modules/config_setting');
 
-const auth = new Auth();
-// 预览与下载共用同一份配置文件：这里只读取播放 CDN 与预览多线程开关
-const setting = new Setting();
-setting.load();
+let auth = null;
+let setting = null;
+let wbi = defaultWbi;
+let gaia = defaultGaia;
+let biliApi = null;
+
+function getAuth() {
+    if (!auth) auth = new Auth();
+    return auth;
+}
+
+function getBiliApi() {
+    if (!biliApi) {
+        biliApi = new BiliApiClient({ auth: getAuth(), wbi, gaia, got });
+    }
+    return biliApi;
+}
+
+function getSetting() {
+    if (!setting) {
+        setting = new Setting();
+        setting.load();
+    }
+    return setting;
+}
 
 const QUALITY_MAP = {
     127: '8K 超高清',
@@ -315,8 +337,9 @@ function ensureProxyServer() {
             const baseHeaders = buildCdnHeaders(bvid);
 
             // 每次请求都读取最新设置：播放 CDN 与预览多线程开关改完即生效，无需重启预览
-            const playUrl = applyCdnHost(targetUrl, setting.getPlayCdnHost());
-            const multiThreadEnabled = setting.getPreviewMultiThreadEnabled();
+            const currentSetting = getSetting();
+            const playUrl = applyCdnHost(targetUrl, currentSetting.getPlayCdnHost());
+            const multiThreadEnabled = currentSetting.getPreviewMultiThreadEnabled();
 
             try {
                 // 关闭多线程时无需探测总大小，直接按客户端 Range 单连接透传
@@ -432,29 +455,7 @@ function toProxyUrl(originalUrl, bvid, port) {
 
 // 获取下载同款的 DASH 视频流及音频流
 async function fetchPreviewDashStreams(bvid, cid) {
-    await auth.ensureBuvidCredentials();
-    const wbiKeys = await getWbiKeys();
-    const params = {
-        bvid,
-        cid,
-        fnval: 4048,
-        fnver: 0,
-        fourk: 1,
-        web_location: 1315873,
-        gaia_source: 'view-card',
-    };
-    const cookie = auth.getConstructedCookie();
-    const response = await requestWithVVoucher((gaiaVtoken) => {
-        const wbiQuery = encWbi(withGaiaVtoken(params, gaiaVtoken), wbiKeys.img_key, wbiKeys.sub_key);
-        return got(`https://api.bilibili.com/x/player/wbi/playurl?${wbiQuery}`, {
-            headers: buildApiHeaders({
-                bvid,
-                cookie: withGaiaCookie(cookie, gaiaVtoken),
-            }),
-            responseType: 'json',
-            http2: true,
-        });
-    });
+    const response = await getBiliApi().getPlayUrl(bvid, cid);
 
     const json = response.body;
     if (json.code !== 0) {
@@ -555,7 +556,7 @@ async function fetchPreviewDanmuXml(cid) {
     const stream = got.stream(url, {
         headers: buildApiHeaders({
             accept: '*/*',
-            cookie: auth.getConstructedCookie(),
+            cookie: getAuth().getConstructedCookie(),
             // 手动解压仅支持 gzip / br / deflate
             extra: { 'Accept-Encoding': 'gzip, deflate, br' },
         }),
@@ -589,7 +590,12 @@ async function fetchPreviewDanmuXml(cid) {
     });
 }
 
-module.exports = function registerPreviewIpc(mainWindow) {
+module.exports = function registerPreviewIpc(mainWindow, context = {}) {
+    if (context.auth) auth = context.auth;
+    if (context.setting) setting = context.setting;
+    if (context.wbi) wbi = context.wbi;
+    if (context.gaia) gaia = context.gaia;
+    if (context.biliApi) biliApi = context.biliApi;
     // 打开视频预览窗口
     ipcMain.handle('openPreviewWindow', (event, payload = {}) => {
         const { bvid, cid, title, videoQualityId, videoCodec, audioQualityId, audioCodec } = payload;

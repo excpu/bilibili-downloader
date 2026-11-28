@@ -214,6 +214,9 @@
                     <button class="btn small setting-tab" type="button" role="tab" aria-selected="false"
                         aria-controls="themeSettingsTab" id="themeSettingsTabButton"
                         data-setting-tab="themeSettingsTab">主题</button>
+                    <button class="btn small setting-tab" type="button" role="tab" aria-selected="false"
+                        aria-controls="mcpSettingsTab" id="mcpSettingsTabButton"
+                        data-setting-tab="mcpSettingsTab">MCP</button>
                 </div>
                 <div class="model-body" id="settingModelBody">
                     <div class="setting-tab-panel" role="tabpanel" id="basicSettingsTab"
@@ -630,6 +633,59 @@
                                 <span>弹窗从触发按钮展开 / 收回</span>
                             </label>
                             <p class="setting-hint">打开弹窗时从对应按钮的位置展开，关闭时收回到该按钮。关闭后使用普通的淡入缩放动画。</p>
+                        </div>
+                    </div>
+
+                    <!-- MCP 选项卡 -->
+                    <div class="setting-tab-panel hidden" role="tabpanel" id="mcpSettingsTab"
+                        aria-labelledby="mcpSettingsTabButton">
+                        <div class="setting-section">
+                            <h3 class="setting-section-title">本地 MCP 服务</h3>
+                            <div class="mcp-status-card">
+                                <div class="mcp-status-row">
+                                    <span class="mcp-status-dot" id="mcpStatusDot"></span>
+                                    <span class="mcp-status-text" id="mcpStatusText">未启动</span>
+                                    <button class="btn brand small" type="button" id="mcpToggleBtn">启动服务</button>
+                                </div>
+                                <div class="path-input-group">
+                                    <input type="text" id="mcpEndpointInput" class="path-input" readonly
+                                        value="http://127.0.0.1:18391/mcp" />
+                                    <button class="btn small" type="button" id="mcpCopyEndpointBtn">复制地址</button>
+                                </div>
+                            </div>
+                            <div class="setting-item">
+                                <label for="mcpPortInput">监听端口（1024 - 65535）：</label>
+                                <div class="path-input-group">
+                                    <input type="number" id="mcpPortInput" class="path-input" min="1024" max="65535"
+                                        value="18391" />
+                                    <button class="btn small" type="button" id="mcpApplyPortBtn">应用端口</button>
+                                </div>
+                            </div>
+                            <label class="setting-checkbox" for="mcpAutoStartCheckbox">
+                                <input type="checkbox" id="mcpAutoStartCheckbox">
+                                <span>启动软件时自动开启 MCP 服务</span>
+                            </label>
+                            <p class="setting-hint" id="mcpHint">仅监听本机 127.0.0.1，无需 Token；Agent 创建的下载任务会实时同步到主界面任务列表。</p>
+                        </div>
+
+                        <div class="setting-section">
+                            <div class="mcp-section-header">
+                                <h3 class="setting-section-title">允许保存目录白名单</h3>
+                                <button class="btn small" type="button" id="mcpAddAllowedDirBtn">添加目录</button>
+                            </div>
+                            <div class="mcp-allowed-list" id="mcpAllowedDirsList">
+                                <div class="mcp-allowed-empty">暂未配置允许目录，Agent 无法创建下载任务。</div>
+                            </div>
+                            <p class="setting-hint" id="mcpDirHint">Agent 仅可将视频保存到以上目录或其子目录内；系统敏感目录（如系统盘根目录、Windows、Program Files、AppData、.ssh、本软件数据目录等）永久禁止。</p>
+                        </div>
+
+                        <div class="setting-section">
+                            <div class="mcp-section-header">
+                                <h3 class="setting-section-title">Agent 接入参考</h3>
+                                <button class="btn small" type="button" id="mcpCopyConfigBtn">复制配置</button>
+                            </div>
+                            <pre class="mcp-config-preview" id="mcpConfigPreview"></pre>
+                            <p class="setting-hint">已暴露工具：query_video（查询视频与清晰度）、create_download_task（创建下载任务）、get_download_progress（查询总体进度）、get_task_progress（按 UID 查询单任务进度）。</p>
                         </div>
                     </div>
                 </div>

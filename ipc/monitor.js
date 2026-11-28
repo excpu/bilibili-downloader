@@ -4,9 +4,13 @@ const { ipcMain, BrowserWindow } = require('electron');
 const path = require('path');
 
 const theme = require('../modules/theme');
-const hub = require('../modules/live_room_hub');
+const defaultHub = require('../modules/live_room_hub');
 const danmakuji = require('./danmakuji');
-const { resolveRoom, fetchPlayUrl } = require('../modules/bilibili_live');
+const defaultBilibiliLive = require('../modules/bilibili_live');
+
+let hub = defaultHub;
+let resolveRoom = defaultBilibiliLive.resolveRoom;
+let fetchPlayUrl = defaultBilibiliLive.fetchPlayUrl;
 
 // 顶栏与页面底色，与 monitor.css 中的取值保持一致
 const MONITOR_THEME = {
@@ -64,7 +68,10 @@ function openMonitorWindow() {
     return { success: true };
 }
 
-module.exports = function registerMonitorIpc() {
+module.exports = function registerMonitorIpc(mainWindow, context = {}) {
+    if (context.liveRoomHub) hub = context.liveRoomHub;
+    if (context.bilibiliLive?.resolveRoom) resolveRoom = context.bilibiliLive.resolveRoom;
+    if (context.bilibiliLive?.fetchPlayUrl) fetchPlayUrl = context.bilibiliLive.fetchPlayUrl;
     ipcMain.handle('openMonitor', () => {
         try {
             return openMonitorWindow();

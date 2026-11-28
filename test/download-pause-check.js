@@ -234,7 +234,9 @@ test('资源变化时丢弃旧断点，合并期间暂停保留完整音视频�
         'https://cdn.example/audio-v2https://cdn.example/video-v2');
 });
 
-function frontendHarness(invoke, storage = new Map()) {
+const { DownloadManager } = require('../modules/download_manager');
+
+function frontendHarness(managerOptions = {}, storage = new Map()) {
     const elements = new Map();
     class Element {
         constructor() { this.style = {}; this.listeners = {}; this.children = []; this.textContent = ''; }
@@ -246,6 +248,55 @@ function frontendHarness(invoke, storage = new Map()) {
     const listeners = {};
     const ipcListeners = {};
     const alerts = [];
+
+    const manager = new DownloadManager({
+        setting: {
+            resolveDownloadDir: () => os.tmpdir(),
+            getDownloadEngine: () => 'node-multi',
+            getNodeResumeEnabled: () => false,
+            getConcurrency: () => 2,
+            getCdnHost: () => '',
+            resolveOutputFormat: () => 'mp4',
+            getDanmuDownloadMethod: () => 'traditional',
+            getDanmakuSettings: () => ({ convertToAss: false, convertStandalone: false, keepXml: true, assOptions: {} }),
+            getSubtitleSettings: () => ({ format: 'srt', appendLanguage: false, assOptions: {} }),
+        },
+        auth: { getConstructedCookie: () => '', async ensureBuvidCredentials() {} },
+        wbi: { getWbiKeys: async () => ({ img_key: '', sub_key: '' }), encWbi: () => '' },
+        gaia: { requestWithVVoucher: async (fn) => fn(null), withGaiaVtoken: (p) => p, withGaiaCookie: (c) => c },
+        downloadSubtitle: async () => ({ success: true }),
+        downloadDanmu: async () => {},
+        downloadCover: async () => {},
+        fetchPlayerConfig: async () => ({ success: true, data: { data: { subtitle: { subtitles: [] } } } }),
+        persist: Boolean(managerOptions.userDataDir),
+        ...managerOptions,
+    });
+
+    const emitToRenderer = (ch, ...args) => {
+        if (typeof ipcListeners[ch] === 'function') {
+            ipcListeners[ch](...args);
+        }
+    };
+    manager.on('progress', (info) => emitToRenderer('download-progress', info));
+    manager.on('finished', (uid) => emitToRenderer('download-finished', uid));
+    manager.on('task-added', (task, snapshot) => emitToRenderer('download:task-added', task, snapshot));
+    manager.on('task-updated', (task, snapshot) => emitToRenderer('download:task-updated', task, snapshot));
+    manager.on('task-removed', (info, snapshot) => emitToRenderer('download:task-removed', info, snapshot));
+    manager.on('state-changed', (snapshot) => emitToRenderer('download:state-changed', snapshot));
+    manager.on('notify', (payload) => emitToRenderer('download:notify', payload));
+
+    const invoke = async (ch, arg) => {
+        if (ch === 'download:list') return manager.loadPersistedTasks();
+        if (ch === 'download:migrateLegacy') return manager.migrateLegacyTasks(arg);
+        if (ch === 'download:enqueue') return manager.enqueue(arg);
+        if (ch === 'download:pause') return manager.pauseTask(arg);
+        if (ch === 'download:resume') return manager.resumeTask(arg);
+        if (ch === 'download:cancel') return manager.cancelTask(arg);
+        if (ch === 'download:retry') return manager.retryTask(arg);
+        if (ch === 'download:delete') return manager.deleteFailedTask(arg);
+        throw new Error(`Unexpected IPC invoke: ${ch}`);
+    };
+
     const context = vm.createContext({
         document: {
             getElementById(id) {
@@ -260,33 +311,43 @@ function frontendHarness(invoke, storage = new Map()) {
             addEventListener() {}, innerWidth: 1000, innerHeight: 800,
         },
         console: quietConsole, alert: message => alerts.push(message),
-        model: { showErrorMessage: message => alerts.push(message) },
+        model: {
+            showErrorMessage: message => alerts.push(message),
+            showSuccessMessage: message => alerts.push(message),
+        },
         $tasksContainer: new Element(),
         localStorage: {
             getItem: key => storage.get(key) ?? null,
             setItem: (key, value) => storage.set(key, value),
+            removeItem: key => storage.delete(key),
         },
     });
     vm.runInContext(fs.readFileSync(path.join(root, 'web', 'download_task.js'), 'utf8'), context);
-    return { run: code => vm.runInContext(code, context), elements, listeners, ipcListeners, alerts, storage };
+    return { run: code => vm.runInContext(code, context), manager, elements, listeners, ipcListeners, alerts, storage };
 }
 
 test('右键暂停当前任务后自动下载后续任务，恢复排到队尾，暂停进度不被覆盖', async () => {
     const runs = [];
     const pending = new Map();
-    const frontend = frontendHarness(async (ch, task) => {
-        if (ch === 'completeDownload') return { success: true };
-        if (ch === 'pauseDownload') {
-            pending.get(task).resolve({ paused: true, success: false });
-            return { success: true };
-        }
-        assert.equal(ch, 'downloadTarget');
-        runs.push(task.uid);
-        const wait = deferred();
-        pending.set(task.uid, wait);
-        return wait.promise;
+    const frontend = frontendHarness({
+        runDownloadTarget: (task) => {
+            runs.push(task.uid);
+            const wait = deferred();
+            pending.set(task.uid, wait);
+            return wait.promise;
+        },
     });
-    frontend.run("taskQuene = [{ uid: 'a', cid: 1 }, { uid: 'b', cid: 2 }]; taskManager()");
+    frontend.manager.pauseDownload = (uid) => {
+        pending.get(uid)?.resolve({ paused: true, success: false });
+        return { success: true };
+    };
+    frontend.manager.cleanupDownload = async () => ({ success: true });
+
+    frontend.manager.enqueue([
+        { uid: 'a', title: 'first', bvid: 'BV1', cid: 1 },
+        { uid: 'b', title: 'second', bvid: 'BV2', cid: 2 },
+    ]);
+    await new Promise(resolve => setImmediate(resolve));
     await frontend.listeners.contextmenu({
         target: { closest: () => ({ id: 'task-a' }) }, preventDefault() {}, clientX: 0, clientY: 0,
     });
@@ -294,7 +355,7 @@ test('右键暂停当前任务后自动下载后续任务，恢复排到队尾�
     frontend.run("$pauseMenuItem.listeners.click()");
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(runs, ['a', 'b']);
-    assert.equal(frontend.run("pausedTasks.has('a')"), true);
+    assert.equal(frontend.manager.tasks.get('a').status, 'paused');
     assert.equal(frontend.elements.get('status-a').textContent, '已暂停');
     frontend.ipcListeners['download-progress']({ currentUid: 'a', avId: 'audio', progress: 10, speed: '1.00' });
     assert.equal(frontend.elements.get('status-a').textContent, '已暂停');
@@ -304,53 +365,73 @@ test('右键暂停当前任务后自动下载后续任务，恢复排到队尾�
     });
     assert.equal(frontend.run('$pauseMenuItem.textContent'), '恢复下载');
     frontend.run('$pauseMenuItem.listeners.click()');
-    assert.equal(frontend.run('taskQuene[1].uid'), 'a');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(frontend.manager.queue[1], 'a');
     pending.get('b').resolve({ success: true });
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(runs, ['a', 'b', 'a']);
-    assert.equal(frontend.run('taskQuene[0].resume'), true);
+    assert.equal(frontend.manager.tasks.get('a').resume, true);
     pending.get('a').resolve({ success: true });
     await new Promise(resolve => setImmediate(resolve));
-    assert.equal(frontend.run('globalTaskLock'), false);
+    assert.equal(frontend.manager.activeUid, null);
     assert.deepEqual(frontend.alerts, []);
 });
 
 test('排队任务可暂停/取消，获取 CID 期间暂停不会开始下载', async () => {
     const info = deferred();
     const calls = [];
-    const frontend = frontendHarness(async (ch, payload) => {
-        calls.push(ch);
-        if (ch === 'getVideoInfo') return info.promise;
-        if (ch === 'cleanupFailedDownload') return { success: true };
-        throw new Error(`Unexpected ${ch}: ${payload}`);
+    const frontend = frontendHarness({
+        fetchVideoInfo: async () => {
+            calls.push('getVideoInfo');
+            return info.promise;
+        },
+        runDownloadTarget: async () => {
+            throw new Error('Unexpected runDownloadTarget');
+        },
     });
-    frontend.run("taskQuene = [{ uid: 'a' }, { uid: 'b', cid: 2 }]; taskManager()");
+    frontend.manager.cleanupDownload = async () => {
+        calls.push('cleanupFailedDownload');
+        return { success: true };
+    };
+    frontend.manager.enqueue([
+        { uid: 'a', title: 'first', bvid: 'BV1' },
+        { uid: 'b', title: 'second', bvid: 'BV2', cid: 2 },
+    ]);
     await frontend.run("pauseTask('b'); pauseTask('a')");
     await new Promise(resolve => setImmediate(resolve));
-    assert.equal(frontend.run('pausedTasks.size'), 2);
-    assert.equal(frontend.run('globalTaskLock'), false);
+    assert.equal([...frontend.manager.tasks.values()].filter(t => t.status === 'paused').length, 2);
+    assert.equal(frontend.manager.activeUid, null);
     info.resolve({ success: true, data: { cid: 1 } });
     await new Promise(resolve => setImmediate(resolve));
-    assert.equal(frontend.run('pausedTasks.size'), 2);
-    frontend.run("cancelTask('a'); cancelTask('b')");
-    assert.equal(frontend.run('pausedTasks.size'), 0);
+    assert.equal([...frontend.manager.tasks.values()].filter(t => t.status === 'paused').length, 2);
+    await frontend.run("cancelTask('a'); cancelTask('b')");
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(frontend.manager.tasks.size, 0);
     assert.deepEqual(calls, ['getVideoInfo', 'cleanupFailedDownload', 'cleanupFailedDownload']);
 });
 
 test('恢复后仍在排队的任务被取消时清理断点', async () => {
     const removed = [];
-    const frontend = frontendHarness(async (ch, task) => {
-        assert.equal(ch, 'cleanupFailedDownload');
+    const waitA = deferred();
+    const frontend = frontendHarness({
+        runDownloadTarget: () => waitA.promise,
+    });
+    frontend.manager.cleanupDownload = async (task) => {
         removed.push(task.uid);
         return { success: true };
-    });
-    frontend.run("globalTaskLock = true; taskQuene = [{ uid: 'a', cid: 1 }, { uid: 'b', cid: 2, resume: true }]");
+    };
+    frontend.manager.enqueue([
+        { uid: 'a', title: 'first', bvid: 'BV1', cid: 1 },
+        { uid: 'b', title: 'second', bvid: 'BV2', cid: 2, resume: true },
+    ]);
+    await new Promise(resolve => setImmediate(resolve));
     await frontend.run("pauseTask('b')");
-    frontend.run("resumeTask('b'); cancelTask('b')");
+    await frontend.run("resumeTask('b'); cancelTask('b')");
+    await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(removed, ['b']);
-    assert.equal(frontend.run('taskQuene.length'), 1);
-    assert.equal(frontend.run('pausedTasks.size'), 0);
-    assert.equal(frontend.run('globalTaskLock'), true);
+    assert.equal(frontend.manager.queue.length, 1);
+    assert.equal([...frontend.manager.tasks.values()].filter(t => t.status === 'paused').length, 0);
+    assert.equal(frontend.manager.activeUid, 'a');
 });
 
 for (const engine of ['node', 'node-multi']) {
@@ -487,69 +568,151 @@ test('同名任务的 UID 后缀隔离断点与清理，成品保留原标题并
 });
 
 test('CID/下载 IPC 异常及附属文件失败都释放队列，失败任务可重试', async () => {
-    for (const failingChannel of ['getVideoInfo', 'downloadTarget', 'downloadDanmu', 'downloadCover']) {
+    for (const failingStage of ['getVideoInfo', 'downloadTarget', 'downloadDanmu', 'downloadCover']) {
         const downloads = [];
         let failing = true;
-        const frontend = frontendHarness(async (ch, task) => {
-            if (failing && ch === failingChannel && (ch === 'getVideoInfo' || task.uid === 'a' || task.title === 'first')) {
-                throw new Error(`broken ${ch}`);
-            }
-            if (ch === 'downloadTarget') downloads.push(task.uid);
-            if (ch === 'getVideoInfo') return { success: true, data: { cid: 1 } };
-            return { success: true };
+        const frontend = frontendHarness({
+            fetchVideoInfo: async () => {
+                if (failing && failingStage === 'getVideoInfo') throw new Error(`broken ${failingStage}`);
+                return { success: true, data: { cid: 1 } };
+            },
+            runDownloadTarget: async (task) => {
+                if (failing && failingStage === 'downloadTarget' && task.uid === 'a') {
+                    throw new Error(`broken ${failingStage}`);
+                }
+                downloads.push(task.uid);
+                return { success: true };
+            },
+            downloadDanmu: async (payload) => {
+                if (failing && failingStage === 'downloadDanmu' && payload.title === 'first') {
+                    throw new Error(`broken ${failingStage}`);
+                }
+            },
+            downloadCover: async (payload) => {
+                if (failing && failingStage === 'downloadCover' && payload.title === 'first') {
+                    throw new Error(`broken ${failingStage}`);
+                }
+            },
         });
-        await frontend.run(`taskQuene = [
-            { uid: 'a', title: 'first', bvid: 'BV1', cid: ${failingChannel === 'getVideoInfo' ? 'null' : '1'}, danmu: true, cover: true, coverUrl: 'https://example.com/cover' },
-            { uid: 'b', title: 'second', bvid: 'BV2', cid: 2 }
-        ]; taskManager()`);
+        frontend.manager.cleanupDownload = async () => ({ success: true });
+        frontend.manager.enqueue([
+            {
+                uid: 'a', title: 'first', bvid: 'BV1',
+                cid: failingStage === 'getVideoInfo' ? null : 1,
+                danmu: true, cover: true, coverUrl: 'https://example.com/cover',
+            },
+            { uid: 'b', title: 'second', bvid: 'BV2', cid: 2 },
+        ]);
         await new Promise(resolve => setImmediate(resolve));
-        assert.equal(frontend.run('globalTaskLock'), false);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(frontend.manager.activeUid, null);
         assert.ok(downloads.includes('b'));
-        assert.equal(frontend.run('taskQuene.length'), 0);
-        assert.equal(frontend.run("failedTasks.has('a')"),
-            failingChannel === 'getVideoInfo' || failingChannel === 'downloadTarget');
-        assert.ok(frontend.alerts.some(message => message.includes(`broken ${failingChannel}`)));
+        assert.equal(frontend.manager.queue.length, 0);
+        const taskA = frontend.manager.tasks.get('a');
+        const expectFailed = failingStage === 'getVideoInfo' || failingStage === 'downloadTarget';
+        assert.equal(taskA?.status === 'failed', expectFailed);
+        assert.ok(frontend.alerts.some(message => message.includes(`broken ${failingStage}`)));
         failing = false;
-        if (frontend.run("failedTasks.has('a')")) {
-            frontend.run("retryFailedTask('a')");
+        if (expectFailed) {
+            await frontend.run("retryFailedTask('a')");
+            await new Promise(resolve => setImmediate(resolve));
             await new Promise(resolve => setImmediate(resolve));
             assert.equal(downloads.at(-1), 'a');
-            assert.equal(frontend.run('failedTasks.size'), 0);
-            assert.equal(frontend.run('globalTaskLock'), false);
+            assert.equal(frontend.manager.tasks.has('a'), false);
+            assert.equal(frontend.manager.activeUid, null);
         }
     }
 });
 
-test('重启恢复排队/暂停/失败任务及选项，等待手动继续且不会自动发起下载', async () => {
-    const storage = new Map();
-    const original = frontendHarness(async () => new Promise(() => {}), storage);
-    original.run(`taskQuene = [
-        { uid: 'a', title: 'first', bvid: 'BV1', cid: 1, videoQualityId: 80, videoCodec: 'avc1',
-          audioQualityId: 30280, folderNames: ['folder'], subtitleLanguage: 'zh-CN', danmu: true },
-        { uid: 'b', title: 'second', bvid: 'BV2', cid: 2 }
-    ]; taskManager(); pauseTask('b');
-    markTaskFailed({ uid: 'c', title: 'third', bvid: 'BV3', cid: 3 }); saveDownloadTasks();`);
+test('重启恢复排队/暂停/失败任务及选项，等待手动继续且不会自动发起下载', async (t) => {
+    const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bili-dm-persist-'));
+    t.after(() => fs.rmSync(userDataDir, { recursive: true, force: true }));
+
+    const original = frontendHarness({
+        userDataDir,
+        runDownloadTarget: async () => new Promise(() => {}),
+    });
+    original.manager.enqueue([
+        {
+            uid: 'a', title: 'first', bvid: 'BV1', cid: 1, videoQualityId: 80, videoCodec: 'avc1',
+            audioQualityId: 30280, folderNames: ['folder'], subtitleLanguage: 'zh-CN', danmu: true,
+        },
+        { uid: 'b', title: 'second', bvid: 'BV2', cid: 2 },
+    ]);
+    await original.manager.pauseTask('b');
+    original.manager.tasks.set('c', {
+        uid: 'c', title: 'third', bvid: 'BV3', cid: 3, status: 'failed', statusText: '下载失败', statusColor: 'var(--err)',
+    });
+    original.manager.savePersistedTasks();
+
     const calls = [];
-    const restored = frontendHarness(async (ch, task) => {
-        calls.push({ ch, task });
-        return { success: true };
-    }, storage);
-    assert.equal(restored.run('pausedTasks.size'), 3);
-    assert.equal(restored.run('globalTaskLock'), false);
-    assert.equal(restored.run('taskQuene.length'), 0);
+    const restored = frontendHarness({
+        userDataDir,
+        runDownloadTarget: async (task) => {
+            calls.push(task);
+            return { success: true };
+        },
+    });
+    restored.manager.cleanupDownload = async () => ({ success: true });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal([...restored.manager.tasks.values()].filter(item => item.status === 'paused').length, 3);
+    assert.equal(restored.manager.activeUid, null);
+    assert.equal(restored.manager.queue.length, 0);
     assert.deepEqual(calls, []);
     assert.equal(restored.elements.get('status-a').textContent, '已恢复，等待继续');
-    restored.run("resumeTask('a')");
+    assert.equal(restored.elements.get('taskCount').innerText, 3);
+    await restored.run("resumeTask('a')");
     await new Promise(resolve => setImmediate(resolve));
-    const task = calls.find(call => call.ch === 'downloadTarget').task;
+    await new Promise(resolve => setImmediate(resolve));
+    const task = calls[0];
     assert.equal(task.resume, true);
     assert.equal(task.videoQualityId, 80);
     assert.equal(task.audioQualityId, 30280);
     assert.equal(task.subtitleLanguage, 'zh-CN');
     assert.deepEqual(Array.from(task.folderNames), ['folder']);
-    const saved = JSON.parse([...storage.values()][0]);
+    const saved = JSON.parse(fs.readFileSync(path.join(userDataDir, 'download-tasks.json'), 'utf8'));
     assert.deepEqual(saved.tasks.map(item => item.uid).sort(), ['b', 'c']);
     assert.ok(saved.tasks.every(item => !('downloading' in item)));
+});
+
+test('旧版 localStorage 任务首次启动自动迁移至主进程持久化，外部入队任务自动在前端渲染', async (t) => {
+    const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bili-dm-migrate-'));
+    t.after(() => fs.rmSync(userDataDir, { recursive: true, force: true }));
+
+    const storage = new Map([[
+        'bilibili-download-tasks-v1',
+        JSON.stringify({
+            version: 1,
+            tasks: [{ uid: 'legacy1', title: '旧版任务', bvid: 'BVlegacy', cid: 100 }],
+        }),
+    ]]);
+    const waitExternal = deferred();
+    const frontend = frontendHarness({
+        userDataDir,
+        runDownloadTarget: () => waitExternal.promise,
+    }, storage);
+
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(storage.has('bilibili-download-tasks-v1'), false);
+    assert.equal(frontend.manager.tasks.get('legacy1')?.status, 'paused');
+    assert.equal(frontend.elements.get('status-legacy1').textContent, '已恢复，等待继续');
+    assert.equal(frontend.elements.get('taskCount').innerText, 1);
+
+    // 主进程直接入队（如未来 MCP 创建任务），前端无需主动操作即可自动同步显示
+    frontend.manager.enqueue({
+        uid: 'mcp1',
+        title: '外部创建任务',
+        bvid: 'BVmcp',
+        cid: 200,
+        destDir: path.join(userDataDir, 'custom-dest'),
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(frontend.elements.get('status-mcp1').textContent, '准备下载中');
+    assert.equal(frontend.elements.get('taskCount').innerText, 2);
+    assert.equal(
+        frontend.manager.resolveTaskDir(frontend.manager.tasks.get('mcp1')),
+        path.join(userDataDir, 'custom-dest')
+    );
 });
 
 test('真实 AAC/AVC 样本可通过 UID 临时文件合并和纯音频转封装', { timeout: 30000 }, async t => {

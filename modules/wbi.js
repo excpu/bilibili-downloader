@@ -5,7 +5,12 @@ const md5 = require('md5');
 
 const Auth = require('./auth');
 const { buildApiHeaders } = require('./http_headers');
-const auth = new Auth();
+
+let defaultAuth = null;
+function getDefaultAuth() {
+    if (!defaultAuth) defaultAuth = new Auth();
+    return defaultAuth;
+}
 
 const mixinKeyEncTab = [
     46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49,
@@ -43,8 +48,8 @@ function encWbi(params, img_key, sub_key) {
 }
 
 // 获取最新的 img_key 和 sub_key
-async function getWbiKeys(signal) {
-    const credentialCookie = auth.getConstructedCookie();
+async function fetchWbiKeys(authInstance, signal) {
+    const credentialCookie = authInstance.getConstructedCookie();
     const timeoutController = !signal && typeof AbortController === 'function' ? new AbortController() : null;
     const timeoutTimer = timeoutController ? setTimeout(() => timeoutController.abort(), 10000) : null;
     try {
@@ -86,7 +91,21 @@ async function getWbiKeys(signal) {
         if (timeoutTimer) clearTimeout(timeoutTimer);
     }
 }
+
+function createWbi({ auth } = {}) {
+    const resolveAuth = () => auth || getDefaultAuth();
+    return {
+        encWbi,
+        getWbiKeys: (signal) => fetchWbiKeys(resolveAuth(), signal),
+    };
+}
+
+function getWbiKeys(signal) {
+    return fetchWbiKeys(getDefaultAuth(), signal);
+}
+
 module.exports = {
     encWbi,
     getWbiKeys,
+    createWbi,
 };

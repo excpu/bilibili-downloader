@@ -254,6 +254,7 @@ test('statistics IPC requests documented endpoints and reports partial failures'
         if (name === '../modules/auth') return Auth;
         if (name === '../modules/wbi') return {};
         if (name === '../modules/gaia_vgate') return {};
+        if (name === '../modules/bili_api') return require('../modules/bili_api');
         if (name === '../modules/http_headers') return require('../modules/http_headers');
         if (name === 'got') return async (url, options) => {
             requests.push({ url, options });

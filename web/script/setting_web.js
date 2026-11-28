@@ -52,6 +52,23 @@ function createSettingWeb() {
     const $danmakuKeepXml = document.getElementById('danmakuKeepXml');
     const $danmakuAssSettings = document.getElementById('danmakuAssSettings');
     const $danmakuOptionInputs = [...document.querySelectorAll('[data-danmaku-option]')];
+    const $mcpStatusDot = document.getElementById('mcpStatusDot');
+    const $mcpStatusText = document.getElementById('mcpStatusText');
+    const $mcpToggleBtn = document.getElementById('mcpToggleBtn');
+    const $mcpEndpointInput = document.getElementById('mcpEndpointInput');
+    const $mcpCopyEndpointBtn = document.getElementById('mcpCopyEndpointBtn');
+    const $mcpPortInput = document.getElementById('mcpPortInput');
+    const $mcpApplyPortBtn = document.getElementById('mcpApplyPortBtn');
+    const $mcpAutoStartCheckbox = document.getElementById('mcpAutoStartCheckbox');
+    const $mcpHint = document.getElementById('mcpHint');
+    const $mcpAddAllowedDirBtn = document.getElementById('mcpAddAllowedDirBtn');
+    const $mcpAllowedDirsList = document.getElementById('mcpAllowedDirsList');
+    const $mcpDirHint = document.getElementById('mcpDirHint');
+    const $mcpConfigPreview = document.getElementById('mcpConfigPreview');
+    const $mcpCopyConfigBtn = document.getElementById('mcpCopyConfigBtn');
+    let mcpRunning = false;
+    const MCP_DEFAULT_HINT = '仅监听本机 127.0.0.1，无需 Token；Agent 创建的下载任务会实时同步到主界面任务列表。';
+    const MCP_DIR_DEFAULT_HINT = 'Agent 仅可将视频保存到以上目录或其子目录内；系统敏感目录（如系统盘根目录、Windows、Program Files、AppData、.ssh、本软件数据目录等）永久禁止。';
 
     async function openSetting(trigger) {
         openModal(settingModel, trigger);
@@ -69,6 +86,7 @@ function createSettingWeb() {
         await loadOutputFormat();
         await loadSubtitleSettings();
         await loadDanmakuSettings();
+        await loadMcpStatus();
         selectSettingTab('basicSettingsTab');
     }
 
@@ -611,6 +629,181 @@ function createSettingWeb() {
     if ($saveSettingBtn) {
         $saveSettingBtn.addEventListener('click', closeSetting);
     }
+
+    // ---- MCP 设置选项卡 ----
+    function setMcpHint(el, text, isError = false) {
+        if (!el) return;
+        el.textContent = text;
+        el.classList.toggle('cdn-hint-error', Boolean(isError));
+    }
+
+    function buildMcpClientConfig(endpoint) {
+        return JSON.stringify({
+            mcpServers: {
+                'bilibili-downloader': {
+                    type: 'http',
+                    url: endpoint,
+                },
+            },
+        }, null, 2);
+    }
+
+    function renderMcpAllowedDirs(dirs = []) {
+        if (!$mcpAllowedDirsList) return;
+        $mcpAllowedDirsList.innerHTML = '';
+        if (!Array.isArray(dirs) || dirs.length === 0) {
+            const empty = document.createElement('div');
+            empty.className = 'mcp-allowed-empty';
+            empty.textContent = '暂未配置允许目录，Agent 无法创建下载任务。';
+            $mcpAllowedDirsList.appendChild(empty);
+            return;
+        }
+        for (const dirPath of dirs) {
+            const row = document.createElement('div');
+            row.className = 'mcp-allowed-item';
+            const pathSpan = document.createElement('span');
+            pathSpan.className = 'mcp-allowed-path';
+            pathSpan.textContent = dirPath;
+            pathSpan.title = dirPath;
+            const removeBtn = document.createElement('button');
+            removeBtn.className = 'btn small';
+            removeBtn.type = 'button';
+            removeBtn.textContent = '移除';
+            removeBtn.addEventListener('click', async () => {
+                const res = await window.electronAPI.invoke('mcp:removeAllowedDir', dirPath);
+                if (res?.data) applyMcpStatus(res.data);
+                setMcpHint($mcpDirHint, MCP_DIR_DEFAULT_HINT, false);
+            });
+            row.appendChild(pathSpan);
+            row.appendChild(removeBtn);
+            $mcpAllowedDirsList.appendChild(row);
+        }
+    }
+
+    function applyMcpStatus(status) {
+        if (!status) return;
+        mcpRunning = Boolean(status.running);
+        if ($mcpStatusDot) $mcpStatusDot.classList.toggle('running', mcpRunning);
+        if ($mcpStatusText) {
+            $mcpStatusText.textContent = mcpRunning ? `运行中（127.0.0.1:${status.port}）` : '未启动';
+        }
+        if ($mcpToggleBtn) {
+            $mcpToggleBtn.textContent = mcpRunning ? '停止服务' : '启动服务';
+            $mcpToggleBtn.classList.toggle('brand', !mcpRunning);
+        }
+        if ($mcpEndpointInput && status.endpoint) {
+            $mcpEndpointInput.value = status.endpoint;
+        }
+        if ($mcpPortInput && status.port) {
+            $mcpPortInput.value = String(status.port);
+        }
+        if ($mcpAutoStartCheckbox) {
+            $mcpAutoStartCheckbox.checked = Boolean(status.autoStart);
+        }
+        if ($mcpConfigPreview && status.endpoint) {
+            $mcpConfigPreview.textContent = buildMcpClientConfig(status.endpoint);
+        }
+        renderMcpAllowedDirs(status.allowedDirs || []);
+    }
+
+    async function loadMcpStatus() {
+        if (!$mcpToggleBtn) return;
+        try {
+            const res = await window.electronAPI.invoke('mcp:status');
+            if (res?.data) applyMcpStatus(res.data);
+            setMcpHint($mcpHint, MCP_DEFAULT_HINT, false);
+            setMcpHint($mcpDirHint, MCP_DIR_DEFAULT_HINT, false);
+        } catch (error) {
+            setMcpHint($mcpHint, `读取 MCP 状态失败：${error.message}`, true);
+        }
+    }
+
+    async function copyTextWithFeedback(text, btn, originalLabel) {
+        try {
+            if (navigator.clipboard?.writeText) {
+                await navigator.clipboard.writeText(text);
+            }
+            if (btn) {
+                btn.textContent = '已复制';
+                setTimeout(() => { btn.textContent = originalLabel; }, 1200);
+            }
+        } catch {
+            setMcpHint($mcpHint, '复制失败，请手动选中复制。', true);
+        }
+    }
+
+    if ($mcpToggleBtn) {
+        $mcpToggleBtn.addEventListener('click', async () => {
+            $mcpToggleBtn.disabled = true;
+            try {
+                if (mcpRunning) {
+                    const res = await window.electronAPI.invoke('mcp:stop');
+                    if (res?.data) applyMcpStatus(res.data);
+                    setMcpHint($mcpHint, res?.success ? MCP_DEFAULT_HINT : (res?.message || '停止失败'), !res?.success);
+                } else {
+                    const port = Number($mcpPortInput?.value);
+                    const autoStart = Boolean($mcpAutoStartCheckbox?.checked);
+                    const res = await window.electronAPI.invoke('mcp:start', { port, autoStart });
+                    if (res?.data) applyMcpStatus(res.data);
+                    setMcpHint($mcpHint, res?.success ? MCP_DEFAULT_HINT : (res?.message || '启动失败'), !res?.success);
+                }
+            } finally {
+                $mcpToggleBtn.disabled = false;
+            }
+        });
+    }
+
+    if ($mcpApplyPortBtn) {
+        $mcpApplyPortBtn.addEventListener('click', async () => {
+            const port = Number($mcpPortInput?.value);
+            const res = await window.electronAPI.invoke('mcp:updateConfig', { port });
+            if (res?.data) applyMcpStatus(res.data);
+            setMcpHint(
+                $mcpHint,
+                res?.success ? `端口已更新为 ${res.data.port}。` : (res?.message || '端口无效'),
+                !res?.success
+            );
+        });
+    }
+
+    if ($mcpAutoStartCheckbox) {
+        $mcpAutoStartCheckbox.addEventListener('change', async (event) => {
+            const res = await window.electronAPI.invoke('mcp:updateConfig', { autoStart: event.target.checked });
+            if (res?.data) applyMcpStatus(res.data);
+            if (!res?.success) {
+                setMcpHint($mcpHint, res?.message || '更新自动启动设置失败', true);
+            }
+        });
+    }
+
+    if ($mcpAddAllowedDirBtn) {
+        $mcpAddAllowedDirBtn.addEventListener('click', async () => {
+            const res = await window.electronAPI.invoke('mcp:addAllowedDir');
+            if (res?.data) applyMcpStatus(res.data);
+            if (res?.canceled) return;
+            if (res?.success) {
+                setMcpHint($mcpDirHint, MCP_DIR_DEFAULT_HINT, false);
+            } else {
+                setMcpHint($mcpDirHint, res?.message || '无法添加该目录', true);
+            }
+        });
+    }
+
+    if ($mcpCopyEndpointBtn) {
+        $mcpCopyEndpointBtn.addEventListener('click', () => {
+            copyTextWithFeedback($mcpEndpointInput?.value || '', $mcpCopyEndpointBtn, '复制地址');
+        });
+    }
+
+    if ($mcpCopyConfigBtn) {
+        $mcpCopyConfigBtn.addEventListener('click', () => {
+            copyTextWithFeedback($mcpConfigPreview?.textContent || '', $mcpCopyConfigBtn, '复制配置');
+        });
+    }
+
+    window.electronAPI.on('mcp:status', (status) => {
+        applyMcpStatus(status);
+    });
 
 
     // 用户退出登录

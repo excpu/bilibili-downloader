@@ -1,5 +1,4 @@
-﻿const { app, safeStorage } = require('electron');
-const fs = require('fs');
+﻿const fs = require('fs');
 const path = require('path');
 const got = require('got');
 const crypto = require('crypto');
@@ -16,8 +15,8 @@ Uc/prcajMKXvkCKFCWhJYJcLkcM2DKKcSeFpD/j6Boy538YXnR6VhcuUJOhH2x71
 nzPjfdTcqMz7djHum0qSZA0AyCBDABUqCrfNgCiJ00Ra7GmRj+YCK1NJEuewlb40
 JNrRuoEUXpabUzGB8QIDAQAB
 -----END PUBLIC KEY-----`;
-let cookieRefreshPromise = null;
-let cookieRetryAt = 0;
+// 按凭据文件路径隔离刷新去重状态：同文件多实例仍共享去重，不同目录实例互不干扰
+const cookieRefreshStates = new Map();
 
 function parseSetCookies(headers) {
     const cookies = {};
@@ -39,16 +38,31 @@ function isValidCookieValue(value) {
 }
 
 class Auth {
-    constructor() {
-        this.authFilePath = path.join(app.getPath('userData'), 'auth.dat');
+    constructor({ userDataDir, safeStorage } = {}) {
+        if (!userDataDir || !safeStorage) {
+            const electron = require('electron');
+            userDataDir = userDataDir || electron.app.getPath('userData');
+            safeStorage = safeStorage || electron.safeStorage;
+        }
+        this.authFilePath = path.join(userDataDir, 'auth.dat');
+        this._safeStorage = safeStorage;
         this._buvidRefreshPromise = null;
+    }
+
+    _getCookieRefreshState() {
+        let state = cookieRefreshStates.get(this.authFilePath);
+        if (!state) {
+            state = { promise: null, retryAt: 0 };
+            cookieRefreshStates.set(this.authFilePath, state);
+        }
+        return state;
     }
 
     load() {
         try {
             if (fs.existsSync(this.authFilePath)) {
                 const encryptedData = fs.readFileSync(this.authFilePath);
-                const decryptedData = safeStorage.decryptString(encryptedData);
+                const decryptedData = this._safeStorage.decryptString(encryptedData);
                 return JSON.parse(decryptedData);
             } else {
                 // 如果不存在文件则初始化为空
@@ -77,7 +91,7 @@ class Auth {
     save(data, throwOnError = false) {
         try {
             const jsonData = JSON.stringify(data);
-            const encryptedData = safeStorage.encryptString(jsonData);
+            const encryptedData = this._safeStorage.encryptString(jsonData);
             fs.writeFileSync(this.authFilePath, encryptedData);
         } catch (error) {
             // 保存失败
@@ -110,24 +124,25 @@ class Auth {
         data.ticketExpiry = 0;
         data.loginStatus = true;
         this.save(data);
-        cookieRetryAt = 0;
+        this._getCookieRefreshState().retryAt = 0;
     }
 
     async ensureLoginCookie() {
         const data = this.load();
         if (!data?.loginStatus || !isValidCookieValue(data.refreshToken)
             || !isValidCookieValue(data.SESSDATA) || !isValidCookieValue(data.bili_jct)) return;
-        if (cookieRefreshPromise) return cookieRefreshPromise;
-        if (Date.now() < cookieRetryAt) return;
+        const refreshState = this._getCookieRefreshState();
+        if (refreshState.promise) return refreshState.promise;
+        if (Date.now() < refreshState.retryAt) return;
         if (!data.pendingRefreshToken && Date.now() - (data.cookieCheckAt || 0) < COOKIE_CHECK_INTERVAL_MS) return;
 
-        cookieRefreshPromise = this.refreshLoginCookie(data).catch((error) => {
-            cookieRetryAt = Date.now() + COOKIE_RETRY_INTERVAL_MS;
+        refreshState.promise = this.refreshLoginCookie(data).catch((error) => {
+            refreshState.retryAt = Date.now() + COOKIE_RETRY_INTERVAL_MS;
             throw error;
         }).finally(() => {
-            cookieRefreshPromise = null;
+            refreshState.promise = null;
         });
-        return cookieRefreshPromise;
+        return refreshState.promise;
     }
 
     async refreshLoginCookie(initial) {

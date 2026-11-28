@@ -3,10 +3,13 @@ const Setting = require('../modules/config_setting');
 const { fetchCdnList, normalizeCdnHost } = require('../modules/cdn_source');
 const theme = require('../modules/theme');
 
-const setting = new Setting();
-setting.load(); // 加载设置数据
+module.exports = function registerSettingIpc(mainWindow, context = {}) {
+    const setting = context.setting || (() => {
+        const store = new Setting();
+        store.load();
+        return store;
+    })();
 
-module.exports = function registerSettingIpc(mainWindow) {
     ipcMain.handle('getTheme', () => setting.getTheme());
 
     ipcMain.handle('setTheme', (event, pref) => {
@@ -32,11 +35,11 @@ module.exports = function registerSettingIpc(mainWindow) {
 
     ipcMain.handle('setOutputFormat', (event, format) => setting.updateOutputFormat(format));
 
-        ipcMain.handle('getMp4AllowNonStandardAudio', () => setting.getMp4AllowNonStandardAudio());
+    ipcMain.handle('getMp4AllowNonStandardAudio', () => setting.getMp4AllowNonStandardAudio());
 
-        ipcMain.handle('setMp4AllowNonStandardAudio', (event, enabled) =>
-            setting.updateMp4AllowNonStandardAudio(enabled)
-        );
+    ipcMain.handle('setMp4AllowNonStandardAudio', (event, enabled) =>
+        setting.updateMp4AllowNonStandardAudio(enabled)
+    );
 
     ipcMain.handle('getNodeResumeEnabled', () => setting.getNodeResumeEnabled());
     ipcMain.handle('setNodeResumeEnabled', (event, enabled) => {
@@ -135,4 +138,4 @@ module.exports = function registerSettingIpc(mainWindow) {
     ipcMain.handle('setDanmakuSettings', (event, danmakuSettings) =>
         setting.updateDanmakuSettings(danmakuSettings)
     );
-}
+};

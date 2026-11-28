@@ -3,11 +3,16 @@ const protobuf = require('protobufjs');
 const path = require('path');
 // 身份验证相关
 const Auth = require('./auth');
-const auth = new Auth();
 
 // WBI 相关
-const { encWbi, getWbiKeys } = require('./wbi');
+const defaultWbi = require('./wbi');
 const { buildApiHeaders } = require('./http_headers');
+
+let defaultAuth = null;
+function getDefaultAuth() {
+    if (!defaultAuth) defaultAuth = new Auth();
+    return defaultAuth;
+}
 
 /**
  * 延迟函数
@@ -34,7 +39,7 @@ function escapeXml(unsafe) {
 /**
  * 获取视频弹幕（支持自动抓取全部分段）
  */
-async function fetchAllVideoDanmaku(cid, duration) {
+async function fetchAllVideoDanmaku(cid, duration, { auth, wbi } = {}) {
     // 1. 加载 Proto 文件
     const protoPath = path.join(__dirname, '..', 'assets', 'proto', 'dm.proto');
 
@@ -51,9 +56,11 @@ async function fetchAllVideoDanmaku(cid, duration) {
     const totalSegments = Math.ceil(duration / 360);
     console.log(`视频时长 ${duration}s，共需下载 ${totalSegments} 个分段`);
 
+    const currentAuth = auth || getDefaultAuth();
+    const currentWbi = wbi || defaultWbi;
     // 假设这些工具函数在你的上下文可用
-    const credentialCookie = auth.getConstructedCookie();
-    const wbiKeys = await getWbiKeys();
+    const credentialCookie = currentAuth.getConstructedCookie();
+    const wbiKeys = await currentWbi.getWbiKeys();
 
     for (let i = 1; i <= totalSegments; i++) {
         try {
@@ -65,7 +72,7 @@ async function fetchAllVideoDanmaku(cid, duration) {
                 oid: cid,     // 视频 cid [cite: 145]
                 segment_index: i
             };
-            const wbiQuery = encWbi(params, wbiKeys.img_key, wbiKeys.sub_key);
+            const wbiQuery = currentWbi.encWbi(params, wbiKeys.img_key, wbiKeys.sub_key);
 
             // 3. 发送请求
             const response = await got(`https://api.bilibili.com/x/v2/dm/wbi/web/seg.so?${wbiQuery}`, {
@@ -125,9 +132,9 @@ async function fetchAllVideoDanmaku(cid, duration) {
 /**
  * 构造完整的 XML 弹幕文件
  */
-async function constructXMLDanmaku(cid, duration) {
+async function constructXMLDanmaku(cid, duration, deps = {}) {
     try {
-        const danmakuList = await fetchAllVideoDanmaku(cid, duration);
+        const danmakuList = await fetchAllVideoDanmaku(cid, duration, deps);
         const xmlHeader = `<?xml version="1.0" encoding="UTF-8"?><i><chatserver>chat.bilibili.com</chatserver><chatid>${cid}</chatid><mission>0</mission><maxlimit>8000</maxlimit><state>0</state><real_name>0</real_name><source>k-v</source>`;
         const xmlFooter = `</i>`;
 
@@ -162,6 +169,13 @@ async function constructXMLDanmaku(cid, duration) {
     }
 }
 
+function createDanmuProtobuf({ auth, wbi } = {}) {
+    return {
+        constructXMLDanmaku: (cid, duration) => constructXMLDanmaku(cid, duration, { auth, wbi }),
+    };
+}
+
 module.exports = {
-    constructXMLDanmaku
+    constructXMLDanmaku,
+    createDanmuProtobuf,
 };

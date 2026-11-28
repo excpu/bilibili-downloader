@@ -1,36 +1,29 @@
 const { ipcMain } = require('electron');
 const got = require('got');
+
 const Auth = require('../modules/auth');
-const { encWbi, getWbiKeys } = require('../modules/wbi');
-const { requestWithVVoucher, withGaiaVtoken, withGaiaCookie } = require('../modules/gaia_vgate');
+const defaultWbi = require('../modules/wbi');
+const defaultGaia = require('../modules/gaia_vgate');
+const { BiliApiClient } = require('../modules/bili_api');
 const { resolveBvid, buildTimeline } = require('../modules/multi_part');
-const { buildApiHeaders } = require('../modules/http_headers');
 
-const auth = new Auth();
+module.exports = function registerMultiPartIpc(context = {}) {
+    const auth = context.auth || new Auth();
+    const biliApi = context.biliApi || new BiliApiClient({
+        auth,
+        wbi: context.wbi || defaultWbi,
+        gaia: context.gaia || defaultGaia,
+        got,
+    });
 
-module.exports = function registerMultiPartIpc() {
     ipcMain.handle('resolveMultiPartVideo', async (event, input) => {
         try {
             const bvid = await resolveBvid(input);
-            await auth.ensureBuvidCredentials();
-            const keys = await getWbiKeys();
-            const params = { bvid, web_location: 1315873 };
-            const cookie = auth.getConstructedCookie();
-            const response = await requestWithVVoucher((gaiaVtoken) => {
-                const query = encWbi(withGaiaVtoken(params, gaiaVtoken), keys.img_key, keys.sub_key);
-                return got(`https://api.bilibili.com/x/web-interface/wbi/view?${query}`, {
-                    headers: buildApiHeaders({
-                        bvid,
-                        cookie: withGaiaCookie(cookie, gaiaVtoken),
-                    }),
-                    responseType: 'json',
-                    http2: true,
-                });
-            });
-            if (response.body.code !== 0 || !response.body.data) {
-                throw new Error(response.body.message || '获取视频信息失败');
+            const result = await biliApi.getVideoInfo(bvid);
+            if (!result.success || !result.data) {
+                throw new Error(result.message || '获取视频信息失败');
             }
-            return { success: true, data: buildTimeline({ ...response.body.data, bvid }) };
+            return { success: true, data: buildTimeline({ ...result.data, bvid }) };
         } catch (error) {
             console.error('解析分P视频失败:', error);
             return { success: false, message: error.message || '解析视频失败' };

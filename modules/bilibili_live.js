@@ -2,7 +2,7 @@
 const got = require('got');
 
 const Auth = require('./auth');
-const { encWbi, getWbiKeys } = require('./wbi');
+const defaultWbi = require('./wbi');
 const { BROWSER_UA, LIVE_ORIGIN, LIVE_REFERER, buildApiHeaders } = require('./http_headers');
 const {
     decodeSocketData,
@@ -11,7 +11,11 @@ const {
     parseCommandBody,
 } = require('./live_danmaku_protocol');
 
-const auth = new Auth();
+let defaultAuth = null;
+function getDefaultAuth() {
+    if (!defaultAuth) defaultAuth = new Auth();
+    return defaultAuth;
+}
 
 // 弹幕服务器心跳间隔，B 站要求约 30 秒，超过 60 秒未收到心跳会断开连接
 const HEARTBEAT_INTERVAL = 30 * 1000;
@@ -67,12 +71,13 @@ function parseRoomId(input) {
 }
 
 // 短号需要先通过 room_init 换成真实房间号
-async function resolveRoom(input) {
+async function resolveRoom(input, { auth } = {}) {
     const roomId = parseRoomId(input);
     if (!roomId) throw new Error('无法识别的直播间号');
 
-    await auth.ensureBuvidCredentials().catch(() => { });
-    const cookie = auth.getConstructedCookie();
+    const currentAuth = auth || getDefaultAuth();
+    await currentAuth.ensureBuvidCredentials().catch(() => { });
+    const cookie = currentAuth.getConstructedCookie();
 
     const init = await requestJson(`https://api.live.bilibili.com/room/v1/Room/room_init?id=${roomId}`, { cookie });
     if (init.code !== 0 || !init.data) {
@@ -129,9 +134,10 @@ async function resolveRoom(input) {
 }
 
 // 获取直播流地址，优先返回 HTTP-FLV（可直接交给 mpegts.js 播放）
-async function fetchPlayUrl(roomId, qn = 10000) {
-    await auth.ensureBuvidCredentials().catch(() => { });
-    const cookie = auth.getConstructedCookie();
+async function fetchPlayUrl(roomId, qn = 10000, { auth } = {}) {
+    const currentAuth = auth || getDefaultAuth();
+    await currentAuth.ensureBuvidCredentials().catch(() => { });
+    const cookie = currentAuth.getConstructedCookie();
     const query = [
         `room_id=${roomId}`,
         'protocol=0,1',
@@ -254,9 +260,11 @@ function defaultCreateWebSocket(url) {
     }
 }
 
-async function fetchDanmuConfig(roomId) {
-    const authData = await auth.ensureBuvidCredentials().catch(() => auth.load?.() || {});
-    let cookie = auth.getConstructedCookie() || '';
+async function fetchDanmuConfig(roomId, { auth, wbi } = {}) {
+    const currentAuth = auth || getDefaultAuth();
+    const currentWbi = wbi || defaultWbi;
+    const authData = await currentAuth.ensureBuvidCredentials().catch(() => currentAuth.load?.() || {});
+    let cookie = currentAuth.getConstructedCookie() || '';
     let buvid3 = extractCookieField(cookie, 'buvid3');
     // 接口要求 Cookie 中的 buvid3 不为空；若 b_nut 等尚未就绪也应补齐已有 buvid3
     if (!buvid3 && authData?.buvid3 && authData.buvid3 !== 'undefined') {
@@ -268,7 +276,7 @@ async function fetchDanmuConfig(roomId) {
     const timer = controller ? setTimeout(() => controller.abort(), 10000) : null;
     let keys;
     try {
-        keys = await getWbiKeys(controller?.signal);
+        keys = await currentWbi.getWbiKeys(controller?.signal);
     } catch (error) {
         if (error?.name === 'AbortError' && controller?.signal.aborted) {
             throw new Error('获取 WBI 签名密钥超时');
@@ -278,7 +286,7 @@ async function fetchDanmuConfig(roomId) {
         if (timer) clearTimeout(timer);
     }
 
-    const query = encWbi({ id: roomId, type: 0, web_location: '444.8' }, keys.img_key, keys.sub_key);
+    const query = currentWbi.encWbi({ id: roomId, type: 0, web_location: '444.8' }, keys.img_key, keys.sub_key);
     let json;
     try {
         json = await requestJson(
@@ -296,7 +304,7 @@ async function fetchDanmuConfig(roomId) {
     }
 
     // 鉴权包的 uid 必须与 getDanmuInfo 所使用的登录态 mid 一致，否则会被服务器强制断开
-    const data = authData || auth.load?.() || {};
+    const data = authData || currentAuth.load?.() || {};
     const uid = typeof keys?.isLogin === 'boolean'
         ? (keys.isLogin && keys.mid ? Number(keys.mid) : 0)
         : (data.loginStatus && data.DedeUserID ? Number(data.DedeUserID) : 0);
@@ -313,6 +321,8 @@ async function fetchDanmuConfig(roomId) {
 class LiveDanmakuClient {
     constructor(roomId, handlers = {}) {
         this.roomId = roomId;
+        this.auth = handlers.auth || null;
+        this.wbi = handlers.wbi || null;
         this.onMessage = handlers.onMessage || (() => { });
         this.onStatus = handlers.onStatus || (() => { });
         this.createWebSocket = handlers.createWebSocket || defaultCreateWebSocket;
@@ -405,7 +415,7 @@ class LiveDanmakuClient {
 
     async ensureConfig() {
         if (this.hostList.length && this.token) return;
-        const info = await fetchDanmuConfig(this.roomId);
+        const info = await fetchDanmuConfig(this.roomId, { auth: this.auth, wbi: this.wbi });
         this.token = info.token || '';
         this.hostList = normalizeHostList(info.host_list);
         this.uid = info.uid !== undefined ? info.uid : null;
@@ -556,7 +566,8 @@ class LiveDanmakuClient {
     }
 
     sendAuth() {
-        const data = auth.load() || {};
+        const currentAuth = this.auth || getDefaultAuth();
+        const data = currentAuth.load() || {};
         const uid = this.uid != null ? this.uid : (data.loginStatus && data.DedeUserID ? Number(data.DedeUserID) : 0);
         const buvid = this.buvid || data.buvid3 || '';
         this.send(7, JSON.stringify({
@@ -648,10 +659,26 @@ class LiveDanmakuClient {
     }
 }
 
+function createBilibiliLive({ auth, wbi } = {}) {
+    class BoundLiveDanmakuClient extends LiveDanmakuClient {
+        constructor(roomId, handlers = {}) {
+            super(roomId, { ...handlers, auth: handlers.auth || auth, wbi: handlers.wbi || wbi });
+        }
+    }
+    return {
+        parseRoomId,
+        resolveRoom: (input) => resolveRoom(input, { auth }),
+        fetchPlayUrl: (roomId, qn = 10000) => fetchPlayUrl(roomId, qn, { auth }),
+        fetchDanmuConfig: (roomId) => fetchDanmuConfig(roomId, { auth, wbi }),
+        LiveDanmakuClient: BoundLiveDanmakuClient,
+    };
+}
+
 module.exports = {
     parseRoomId,
     resolveRoom,
     fetchPlayUrl,
     fetchDanmuConfig,
     LiveDanmakuClient,
+    createBilibiliLive,
 };

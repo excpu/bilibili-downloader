@@ -905,7 +905,7 @@ test('工具箱包含弹幕姬入口，页面脚本与 IPC 频道一一对应', 
     assert.match(ui, /invoke\('openDanmakujiConsole'\)/);
 
     const ipcIndex = fs.readFileSync(path.join(root, 'ipc', 'index.js'), 'utf8');
-    assert.match(ipcIndex, /registerDanmakujiIpc\(\)/);
+    assert.match(ipcIndex, /registerDanmakujiIpc\(/);
 
     const consoleHtml = fs.readFileSync(path.join(monitorDir, 'danmakuji-console.html'), 'utf8');
     const consoleJs = fs.readFileSync(path.join(monitorDir, 'danmakuji-console.js'), 'utf8');

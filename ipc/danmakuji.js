@@ -5,9 +5,9 @@ const path = require('path');
 const fs = require('fs');
 
 const theme = require('../modules/theme');
-const hub = require('../modules/live_room_hub');
+const defaultHub = require('../modules/live_room_hub');
 const Setting = require('../modules/config_setting');
-const { resolveRoom } = require('../modules/bilibili_live');
+const defaultBilibiliLive = require('../modules/bilibili_live');
 const { sanitizePath } = require('../modules/sanitize_path');
 const { DanmakujiObsServer, validatePort } = require('../modules/danmakuji_obs_server');
 
@@ -38,8 +38,16 @@ const roomWindows = new Map();
 const roomWindowObservers = new Set();
 
 let settingStore = null;
+let hub = defaultHub;
+let resolveRoom = defaultBilibiliLive.resolveRoom;
 let obsServer = null;
 let themeWatcherBound = false;
+
+function bindContext(context = {}) {
+    if (context.setting) settingStore = context.setting;
+    if (context.liveRoomHub) hub = context.liveRoomHub;
+    if (context.bilibiliLive?.resolveRoom) resolveRoom = context.bilibiliLive.resolveRoom;
+}
 
 function getSettingStore() {
     if (!settingStore) settingStore = new Setting();
@@ -75,7 +83,8 @@ function getObsServer() {
     return obsServer;
 }
 
-async function initObsServer() {
+async function initObsServer(context = {}) {
+    bindContext(context);
     const server = getObsServer();
     const saved = getSettingStore().getDanmakujiObsSettings();
     if (!saved.autoStart || server.running) return server.getStatus();
@@ -240,7 +249,8 @@ async function exportTranscript(win, payload = {}) {
     return { success: true, path: result.filePath };
 }
 
-module.exports = function registerDanmakujiIpc() {
+module.exports = function registerDanmakujiIpc(context = {}) {
+    bindContext(context);
     ipcMain.handle('openDanmakujiConsole', () => {
         try {
             return openConsoleWindow();

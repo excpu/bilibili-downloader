@@ -12,23 +12,26 @@ const registerMultiPartIpc = require('./multi_part');
 const registerMonitorIpc = require('./monitor');
 const registerDanmakujiIpc = require('./danmakuji');
 const registerGaiaCaptchaIpc = require('./gaia_captcha');
+const registerMcpIpc = require('./mcp');
 const theme = require('../modules/theme');
+const { createAppContext } = require('../modules/app_context');
 // 为 merge 窗口注册 IPC
 const registerMergeIpc = require('./merge/merge');
 
-module.exports = function registerIpc(mainWindow) {
-    registerInformationIpc(mainWindow);
-    registerDownloadIpc(mainWindow);
-    registerDanmuIpc(mainWindow);
-    registerCoverIpc(mainWindow);
+module.exports = function registerIpc(mainWindow, context = createAppContext()) {
+    registerInformationIpc(mainWindow, context);
+    registerDownloadIpc(mainWindow, context);
+    registerDanmuIpc(mainWindow, context);
+    registerCoverIpc(mainWindow, context);
     registerNewWindowIpc(mainWindow);
-    registerSettingIpc(mainWindow);
-    registerPreviewIpc(mainWindow);
-    registerLibraryIpc();
-    registerMultiPartIpc();
-    registerDanmakujiIpc();
-    registerMonitorIpc(mainWindow);
-    registerGaiaCaptchaIpc(mainWindow);
+    registerSettingIpc(mainWindow, context);
+    registerPreviewIpc(mainWindow, context);
+    registerLibraryIpc(context);
+    registerMultiPartIpc(context);
+    registerDanmakujiIpc(context);
+    registerMonitorIpc(mainWindow, context);
+    registerGaiaCaptchaIpc(mainWindow, context);
+    registerMcpIpc(mainWindow, context);
 
     // 监听模态框打开/关闭状态以动态同步原生控制按钮遮罩颜色
     // 跟随主题的窗口由 theme 模块统一决定符号色，其余窗口沿用传入的颜色
@@ -46,5 +49,5 @@ module.exports = function registerIpc(mainWindow) {
     });
 
     // merge 页面 IPC
-    registerMergeIpc();
+    registerMergeIpc(context);
 }

@@ -218,8 +218,8 @@ function collectEntries(inputRoot, sendLog) {
 // ================== 核心执行逻辑 ==================
 // 合并全部由纯 JS 的 js-media 完成（MP4 走分片 MP4 封装，MKV 走 Matroska 封装），不依赖 ffmpeg。
 
-module.exports = function registerMergeIpc() {
-    const setting = new Setting();
+module.exports = function registerMergeIpc(context = {}) {
+    const setting = context.setting || new Setting();
     // 选择目录
     ipcMain.handle('open-dir-dialog', async (event) => {
         // event.sender 就是发送指令的 mergeWindow 的 webContents

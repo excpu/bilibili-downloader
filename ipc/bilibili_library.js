@@ -1,64 +1,38 @@
 // 这里处理观看历史和收藏夹相关的 API（供"从历史/收藏选择"模态框使用）
 const { ipcMain } = require('electron');
 const got = require('got');
+
 const Auth = require('../modules/auth');
-const { encWbi, getWbiKeys } = require('../modules/wbi');
-const { requestWithVVoucher, withGaiaVtoken, withGaiaUrl, withGaiaCookie } = require('../modules/gaia_vgate');
-const { buildApiHeaders } = require('../modules/http_headers');
+const defaultWbi = require('../modules/wbi');
+const defaultGaia = require('../modules/gaia_vgate');
+const { BiliApiClient } = require('../modules/bili_api');
 
-const auth = new Auth();
-
-// url 为字符串时直接追加 gaia_vtoken；WBI 接口需传入 (gaiaVtoken) => url，以便带上该参数重新签名
-async function libraryGet(url) {
-    await auth.ensureBuvidCredentials();
-    const cookie = auth.getConstructedCookie(); // 登录验证（SESSDATA 等）
-    const buildUrl = typeof url === 'function' ? url : (gaiaVtoken) => withGaiaUrl(url, gaiaVtoken);
-    const response = await requestWithVVoucher((gaiaVtoken) => got(buildUrl(gaiaVtoken), {
-        method: 'GET',
-        headers: buildApiHeaders({
-            cookie: withGaiaCookie(cookie, gaiaVtoken),
-        }),
-        responseType: 'json',
-        http2: true
-    }));
-    return response.body;
-}
-
-// 拉取视频合集（season）内的稿件：合集不能用 fav/resource/list，要走 seasons_archives_list（WBI 签名）
-async function fetchSeasonArchives(seasonId, mid, pageNum = 1, pageSize = 20) {
-    const wbiKeys = await getWbiKeys();
-    const params = {
-        mid: String(mid),
-        season_id: String(seasonId),
-        page_num: String(pageNum),
-        page_size: String(pageSize)
-    };
-    const json = await libraryGet((gaiaVtoken) => {
-        const wbiQuery = encWbi(withGaiaVtoken(params, gaiaVtoken), wbiKeys.img_key, wbiKeys.sub_key);
-        return `https://api.bilibili.com/x/polymer/web-space/seasons_archives_list?${wbiQuery}`;
+module.exports = function registerLibraryIpc(context = {}) {
+    const auth = context.auth || new Auth();
+    const biliApi = context.biliApi || new BiliApiClient({
+        auth,
+        wbi: context.wbi || defaultWbi,
+        gaia: context.gaia || defaultGaia,
+        got,
     });
-    if (json.code !== 0) {
-        return { success: false, code: json.code, message: json.message || '获取合集内容失败' };
-    }
-    const total = Number.parseInt(json.data?.page?.total, 10) || 0;
-    return { success: true, archives: json.data?.archives || [], total };
-}
 
-module.exports = function registerLibraryIpc() {
+    // 拉取视频合集（season）内的稿件：合集不能用 fav/resource/list，要走 seasons_archives_list（WBI 签名）
+    async function fetchSeasonArchives(seasonId, mid, pageNum = 1, pageSize = 20) {
+        const json = await biliApi.getSeasonArchivesPage(seasonId, mid, pageNum, pageSize);
+        if (json.code !== 0) {
+            return { success: false, code: json.code, message: json.message || '获取合集内容失败' };
+        }
+        const total = Number.parseInt(json.data?.page?.total, 10) || 0;
+        return { success: true, archives: json.data?.archives || [], total };
+    }
+
     // 获取观看历史（仅视频稿件）
     ipcMain.handle('getWatchHistory', async (event, cursor = null) => {
         try {
             if (!auth.loadLoginStatus()) {
                 return { success: false, code: -101, message: '请先登录 B 站账号' };
             }
-            const query = new URLSearchParams({
-                type: 'archive', // 只要视频历史记录
-                ps: '20',
-                view_at: String(cursor?.view_at ?? 0),
-                max: String(cursor?.max ?? 0),
-                business: String(cursor?.business ?? ''),
-            });
-            const json = await libraryGet(`https://api.bilibili.com/x/web-interface/history/cursor?${query.toString()}`);
+            const json = await biliApi.getWatchHistoryRaw(cursor);
             if (json.code === 0) {
                 const rawList = json.data?.list || [];
                 const list = rawList.filter(item => item?.history?.business === 'archive' && item?.history?.bvid);
@@ -79,8 +53,8 @@ module.exports = function registerLibraryIpc() {
                 return { success: false, code: -101, message: '请先登录 B 站账号' };
             }
             const [createdJson, collectedJson] = await Promise.all([
-                libraryGet(`https://api.bilibili.com/x/v3/fav/folder/created/list-all?up_mid=${mid}&type=2`),
-                libraryGet(`https://api.bilibili.com/x/v3/fav/folder/collected/list?up_mid=${mid}&pn=1&ps=70&platform=web`),
+                biliApi.getCreatedFavFoldersRaw(mid),
+                biliApi.getCollectedFavFoldersRaw(mid),
             ]);
             if (createdJson.code !== 0) {
                 return { success: false, code: createdJson.code, message: createdJson.message || '获取收藏夹列表失败' };
@@ -147,8 +121,7 @@ module.exports = function registerLibraryIpc() {
             if (!mediaId) {
                 return { success: false, message: '缺少 media_id 参数' };
             }
-            const url = `https://api.bilibili.com/x/v3/fav/resource/list?media_id=${mediaId}&pn=${pn}&ps=20&order=mtime&type=0&rid=0`;
-            const json = await libraryGet(url);
+            const json = await biliApi.getFavResourcesRaw(mediaId, pn);
             if (json.code === 0) {
                 const medias = (json.data?.medias || [])
                     .filter(item => (item?.type === 2 && item?.bvid) || item?.type === 21)

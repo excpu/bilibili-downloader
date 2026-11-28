@@ -2,7 +2,7 @@ const $taskCount = document.getElementById('taskCount');
 const $downloadDanmuCheckbox = document.getElementById("downloadDanmuCheckbox");
 const $downloadCoverCheckbox = document.getElementById("downloadCoverCheckbox");
 
-// 平滑下载速度， alpa 越小越平滑
+// 平滑下载速度，alpha 越小越平滑
 class SpeedSmoother {
     constructor(alpha = 0.4, digits = 2) {
         this.alpha = alpha;
@@ -40,12 +40,15 @@ class SpeedSmoother {
         this.smoothedValue = null;
     }
 }
+
 const speedSmoothers = new Map();
 const lastAvIdMap = new Map();
-
-
 const lastTextUpdateTimeMap = new Map();
 const TEXT_UPDATE_INTERVAL_MS = 1000; // 文字类信息（大小、速度、百分比、预计时间）节流为每 1 秒更新一次，避免频繁跳动
+
+// 仅用于渲染和右键菜单判断的只读任务视图缓存（真相源在主进程 DownloadManager）
+const taskViewMap = new Map();
+let lastSnapshotVersion = -1;
 
 function getSpeedSmoother(uid) {
     if (!speedSmoothers.has(uid)) {
@@ -78,24 +81,130 @@ function formatETA(seconds) {
     return `${String(minutes).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
+function clearProgressState(uid) {
+    speedSmoothers.delete(uid);
+    lastAvIdMap.delete(uid);
+    lastTextUpdateTimeMap.delete(uid);
+}
+
+function removeTaskUi(uid) {
+    clearProgressState(uid);
+    taskViewMap.delete(uid);
+    document.getElementById(`task-${uid}`)?.remove();
+}
+
+function updateTaskCount(snapshot) {
+    if (snapshot && typeof snapshot.taskCount === 'number') {
+        $taskCount.innerText = snapshot.taskCount;
+        return;
+    }
+    let count = 0;
+    for (const task of taskViewMap.values()) {
+        if (task.status !== 'failed') count += 1;
+    }
+    $taskCount.innerText = count;
+}
+
+// 将主进程下发的任务状态同步到对应 DOM 节点（保持原有视觉样式与文案完全一致）
+function applyTaskStateToDom(task, prevStatus = null) {
+    if (task.status === 'finishing') {
+        return;
+    }
+    const uid = task.uid;
+    if (!document.getElementById(`task-${uid}`)) {
+        displayTasks(task);
+    }
+
+    const statusEl = document.getElementById(`status-${uid}`);
+    const speedEl = document.getElementById(`speed-${uid}`);
+    const progressEl = document.getElementById(`progress-${uid}`);
+    const etaEl = document.getElementById(`eta-${uid}`);
+    const percentEl = document.getElementById(`percent-${uid}`);
+
+    if (task.status === 'failed') {
+        if (statusEl) {
+            statusEl.textContent = task.statusText || '下载失败';
+            statusEl.style.color = task.statusColor || 'var(--err)';
+        }
+        if (speedEl) speedEl.textContent = '0.00';
+        if (progressEl) progressEl.style.background = 'var(--err)';
+        if (etaEl) etaEl.textContent = '--:--';
+        if (percentEl) {
+            percentEl.textContent = '失败';
+            percentEl.style.color = 'var(--err)';
+        }
+        clearProgressState(uid);
+        return;
+    }
+
+    if (prevStatus === 'failed' && task.status === 'queued') {
+        if (progressEl) progressEl.style.background = '';
+        if (percentEl) {
+            percentEl.style.color = '';
+            percentEl.textContent = '0%';
+        }
+    }
+
+    if (task.status === 'paused') {
+        if (statusEl) {
+            statusEl.textContent = task.statusText || '已暂停';
+            statusEl.style.color = task.statusColor || '';
+        }
+        if (speedEl) speedEl.textContent = '0.00';
+        if (etaEl) etaEl.textContent = '--:--';
+        clearProgressState(uid);
+        return;
+    }
+
+    if (statusEl && task.statusText) {
+        statusEl.textContent = task.statusText;
+        statusEl.style.color = task.statusColor || '';
+    }
+}
+
+function syncTasksSnapshot(snapshot) {
+    if (!snapshot || !Array.isArray(snapshot.tasks)) return;
+    if (typeof snapshot.version === 'number') {
+        if (snapshot.version < lastSnapshotVersion) return;
+        lastSnapshotVersion = snapshot.version;
+    }
+    const activeSet = new Set();
+    for (const task of snapshot.tasks) {
+        activeSet.add(task.uid);
+        const prev = taskViewMap.get(task.uid);
+        taskViewMap.set(task.uid, task);
+        if (!prev || prev.status !== task.status || prev.statusText !== task.statusText || prev.statusColor !== task.statusColor) {
+            applyTaskStateToDom(task, prev?.status || null);
+        }
+    }
+    for (const uid of [...taskViewMap.keys()]) {
+        if (!activeSet.has(uid)) {
+            removeTaskUi(uid);
+        }
+    }
+    updateTaskCount(snapshot);
+}
+
 const unsubscribe = window.electronAPI.on('download-progress', (data) => {
-    const task = taskQuene.find(item => item.uid === data.currentUid);
-    if (!task || task.pauseRequested || task.cancelled) return;
-    //console.log('进度来了：', data);
-    // { percent: 30, speed: 123456, name: 'xxx' }
-    // 添加容错：检查对应的DOM元素是否存在
+    const task = taskViewMap.get(data.currentUid);
+    if (!task || task.pauseRequested || task.cancelled
+        || task.status === 'pausing' || task.status === 'paused'
+        || task.status === 'cancelling' || task.status === 'failed') {
+        return;
+    }
+
     const progressEl = document.getElementById(`progress-${data.currentUid}`);
     const percentEl = document.getElementById(`percent-${data.currentUid}`);
     const statusEl = document.getElementById(`status-${data.currentUid}`);
     const speedEl = document.getElementById(`speed-${data.currentUid}`);
     const sizeEl = document.getElementById(`size-${data.currentUid}`);
     const etaEl = document.getElementById(`eta-${data.currentUid}`);
-    
+
     if (!progressEl || !statusEl || !speedEl) {
         console.warn(`找不到对应的UI元素，uid: ${data.currentUid}`);
         return;
     }
-    
+
     // 进度条保持高频实时更新（保留小数精度，平滑动画）
     progressEl.style.width = `${data.progress}%`;
 
@@ -177,26 +286,56 @@ const unsubscribe = window.electronAPI.on('download-progress', (data) => {
     }
 });
 
-window.electronAPI.on('download-finished', (data) => {
+window.electronAPI.on('download-finished', (uid) => {
     console.log('下载完成');
-    speedSmoothers.delete(data);
-    lastAvIdMap.delete(data);
-    lastTextUpdateTimeMap.delete(data);
-    let taskEle = document.getElementById(`task-${data}`);
+    clearProgressState(uid);
+    const taskEle = document.getElementById(`task-${uid}`);
     if (taskEle) {
         taskEle.remove();
     }
-    // { percent: 30, speed: 123456, name: 'xxx' }
 });
 
-let taskQuene = [];
-const pausedTasks = new Map();
-const preparationInterrupts = new Map();
+window.electronAPI.on('download:task-added', (task, snapshot) => {
+    if (typeof snapshot?.version === 'number' && snapshot.version >= lastSnapshotVersion) {
+        lastSnapshotVersion = snapshot.version;
+    }
+    taskViewMap.set(task.uid, task);
+    applyTaskStateToDom(task, null);
+    updateTaskCount(snapshot);
+});
 
-let globalTaskLock = false;
+window.electronAPI.on('download:task-updated', (task, snapshot) => {
+    if (typeof snapshot?.version === 'number' && snapshot.version >= lastSnapshotVersion) {
+        lastSnapshotVersion = snapshot.version;
+    }
+    const prev = taskViewMap.get(task.uid);
+    taskViewMap.set(task.uid, task);
+    applyTaskStateToDom(task, prev?.status || null);
+    updateTaskCount(snapshot);
+});
 
-// taskQuene 子项格式
-//{uid,bvid,cid,title,folderNames,videoIndex,audioIndex,videoQualityId,videoCodec,audioQualityId,audioCodec}
+window.electronAPI.on('download:task-removed', (info, snapshot) => {
+    if (typeof snapshot?.version === 'number' && snapshot.version >= lastSnapshotVersion) {
+        lastSnapshotVersion = snapshot.version;
+    }
+    if (info?.uid) {
+        removeTaskUi(info.uid);
+    }
+    updateTaskCount(snapshot);
+});
+
+window.electronAPI.on('download:state-changed', (snapshot) => {
+    syncTasksSnapshot(snapshot);
+});
+
+window.electronAPI.on('download:notify', (payload) => {
+    if (!payload?.message) return;
+    if (payload.type === 'success') {
+        model.showSuccessMessage?.(payload.message);
+    } else if (payload.type === 'error') {
+        model.showErrorMessage?.(payload.message);
+    }
+});
 
 function manageDownloadStart() {
     if (!currentVideoIdentity) {
@@ -233,6 +372,8 @@ async function addTasksToQueue() {
         alert('请先展开合集视频或搜索全部详情');
         return;
     }
+
+    const tasksToEnqueue = [];
     if (currentVideoIdentity.p.length > 0 || currentVideoIdentity.isCollection) {
         const selectedParts = new Set(
             [...document.querySelectorAll('input[name="part[]"]:checked')]
@@ -253,7 +394,7 @@ async function addTasksToQueue() {
                 : `P${partInfo.page} - ${currentVideoIdentity.title} - ${partInfo.part}`;
             const folderNames = layerNames(partInfo);
 
-            const videoEle = {
+            tasksToEnqueue.push({
                 uid,
                 bvid: taskBvid,
                 cid: taskCid,
@@ -270,15 +411,13 @@ async function addTasksToQueue() {
                 danmu: currentVideoIdentity.danmu,
                 cover: currentVideoIdentity.cover,
                 coverUrl: partInfo.coverUrl || currentVideoIdentity.coverUrl,
-                needFetchCid: !taskCid
-            }
-            taskQuene.push(videoEle);
-            displayTasks(videoEle);
+                needFetchCid: !taskCid,
+            });
         }
     } else {
         const uid = `${Date.now()}${Math.round(Math.random() * 1000)}`;
         const folderNames = layerNames(null);
-        const videoEle = {
+        tasksToEnqueue.push({
             uid,
             bvid: currentVideoIdentity.bvid,
             cid: currentVideoIdentity.cid,
@@ -295,12 +434,13 @@ async function addTasksToQueue() {
             danmu: currentVideoIdentity.danmu,
             cover: currentVideoIdentity.cover,
             coverUrl: currentVideoIdentity.coverUrl,
-            needFetchCid: !currentVideoIdentity.cid
-        }
-        taskQuene.push(videoEle);
-        displayTasks(videoEle);
+            needFetchCid: !currentVideoIdentity.cid,
+        });
     }
-    taskManager();
+
+    if (tasksToEnqueue.length > 0) {
+        await window.electronAPI.invoke('download:enqueue', tasksToEnqueue);
+    }
 }
 
 // DOM 插入HTML元素，显示下载任务
@@ -344,7 +484,7 @@ function displayTasks(newTask) {
     const statusSpan = document.createElement("span");
     statusSpan.className = "task-meta-val";
     statusSpan.id = "status-" + newTask.uid;
-    statusSpan.textContent = "排队中";
+    statusSpan.textContent = newTask.statusText || "排队中";
     statusItem.appendChild(statusLabel);
     statusItem.appendChild(statusSpan);
 
@@ -402,140 +542,24 @@ function displayTasks(newTask) {
     $tasksContainer.appendChild($taskItem);
 }
 
-
-// Call弹幕下载
-async function downloadDanmu(cid, title, duration, danmu, uid, folderNames) {
-    if (danmu) {
-        await window.electronAPI.invoke('downloadDanmu', { cid, title, duration, folderNames });
-        //document.getElementById(`status-${uid}`).innerText = "下载弹幕完成";
-        console.log('弹幕下载完成');
-    } else {
-        // 如果不下载弹幕，直接返回'
-        return;
-    }
-}
-// Call 封面下载
-async function downloadCover(cover, coverUrl, title, uid, folderNames) {
-    if (cover && coverUrl) {
-        await window.electronAPI.invoke('downloadCover', { url: coverUrl, title, folderNames });
-        console.log('封面下载完成');
-    } else {
-        // 如果没有封面，直接返回
-        return;
-    }
-}
-
-// 取消后的收尾：移除 UI、出队并继续下一个任务
-function finishCancelledTask(task) {
-    removeTaskUi(task.uid);
-}
-
-function removeTaskUi(uid) {
-    speedSmoothers.delete(uid);
-    lastAvIdMap.delete(uid);
-    lastTextUpdateTimeMap.delete(uid);
-    document.getElementById(`task-${uid}`)?.remove();
-}
-
 function cancelTask(uid) {
-    const pausedTask = pausedTasks.get(uid);
-    const task = pausedTask || taskQuene.find(item => item.uid === uid);
-    if (!task) return;
-    const isCurrent = globalTaskLock && taskQuene[0] === task;
-    if (!isCurrent) {
-        pausedTasks.delete(uid);
-        taskQuene = taskQuene.filter(item => item.uid !== uid);
-        removeTaskUi(uid);
-        if (pausedTask || task.resume) {
-            window.electronAPI.invoke('cleanupFailedDownload', task).catch(error => {
-                model.showErrorMessage(`清理下载任务失败：${error.message}`);
-            });
-        }
-        taskManager();
-        return;
-    }
-    task.cancelled = true;
-    saveDownloadTasks();
-    preparationInterrupts.get(uid)?.();
-    const statusEl = document.getElementById(`status-${uid}`);
-    if (statusEl) {
-        statusEl.textContent = '正在取消...';
-        statusEl.style.color = 'var(--warn)';
-    }
-    window.electronAPI.invoke('cancelDownload', uid);
+    return window.electronAPI.invoke('download:cancel', uid);
 }
 
-function finishPausedTask(task) {
-    task.pauseRequested = false;
-    task.resume = true;
-    pausedTasks.set(task.uid, task);
-    taskQuene = taskQuene.filter(item => item !== task);
-    const statusEl = document.getElementById(`status-${task.uid}`);
-    if (statusEl) {
-        statusEl.textContent = '已暂停';
-        statusEl.style.color = 'var(--warn)';
-    }
-    const speedEl = document.getElementById(`speed-${task.uid}`);
-    const etaEl = document.getElementById(`eta-${task.uid}`);
-    if (speedEl) speedEl.textContent = '0.00';
-    if (etaEl) etaEl.textContent = '--:--';
-    speedSmoothers.delete(task.uid);
-    lastAvIdMap.delete(task.uid);
-    lastTextUpdateTimeMap.delete(task.uid);
-}
-
-async function pauseTask(uid) {
-    const task = taskQuene.find(item => item.uid === uid);
-    if (!task || task.pauseRequested || task.cancelled || task.finishing) return;
-    if (!(globalTaskLock && taskQuene[0] === task)) {
-        pausedTasks.set(uid, task);
-        taskQuene = taskQuene.filter(item => item !== task);
-        const statusEl = document.getElementById(`status-${uid}`);
-        if (statusEl) statusEl.textContent = '已暂停';
-        taskManager();
-        return;
-    }
-    task.pauseRequested = true;
-    const statusEl = document.getElementById(`status-${uid}`);
-    const previousStatus = statusEl ? { text: statusEl.textContent, color: statusEl.style.color } : null;
-    const restoreStatus = () => {
-        task.pauseRequested = false;
-        if (task.downloading && statusEl && previousStatus) {
-            statusEl.textContent = previousStatus.text;
-            statusEl.style.color = previousStatus.color;
-        }
-    };
-    if (statusEl) {
-        statusEl.textContent = '正在暂停...';
-        statusEl.style.color = 'var(--warn)';
-    }
-    if (task.downloading) {
-        try {
-            const result = await window.electronAPI.invoke('pauseDownload', uid);
-            if (!result.success && task.pauseRequested) {
-                restoreStatus();
-                model.showErrorMessage(result.message || '任务已经结束，无法暂停');
-            }
-        } catch (error) {
-            restoreStatus();
-            model.showErrorMessage(`暂停失败：${error.message}`);
-        }
-    } else {
-        preparationInterrupts.get(uid)?.();
-    }
+function pauseTask(uid) {
+    return window.electronAPI.invoke('download:pause', uid);
 }
 
 function resumeTask(uid) {
-    const task = pausedTasks.get(uid);
-    if (!task) return;
-    pausedTasks.delete(uid);
-    const statusEl = document.getElementById(`status-${uid}`);
-    if (statusEl) {
-        statusEl.textContent = '排队中';
-        statusEl.style.color = '';
-    }
-    taskQuene.push(task);
-    taskManager();
+    return window.electronAPI.invoke('download:resume', uid);
+}
+
+function retryFailedTask(uid) {
+    return window.electronAPI.invoke('download:retry', uid);
+}
+
+function deleteFailedTask(uid) {
+    return window.electronAPI.invoke('download:delete', uid);
 }
 
 // 任务右键菜单
@@ -562,92 +586,6 @@ $taskContextMenu.appendChild($retryMenuItem);
 $taskContextMenu.appendChild($cancelMenuItem);
 document.body.appendChild($taskContextMenu);
 
-// 失败的任务：uid -> task，保留 UI，供右键重试或删除
-const failedTasks = new Map();
-
-function markTaskFailed(task) {
-    failedTasks.set(task.uid, task);
-}
-
-const DOWNLOAD_TASK_STORAGE_KEY = 'bilibili-download-tasks-v1';
-
-function saveDownloadTasks() {
-    try {
-        const tasks = [...new Map([...taskQuene, ...pausedTasks.values(), ...failedTasks.values()]
-            .filter(task => !task.cancelled).map(task => [task.uid, task])).values()]
-            .map(({ downloading, finishing, pauseRequested, cancelled, ...task }) => task);
-        localStorage.setItem(DOWNLOAD_TASK_STORAGE_KEY, JSON.stringify({ version: 1, tasks }));
-    } catch (error) {
-        console.error('保存下载任务失败:', error);
-        model.showErrorMessage(`保存下载任务失败，重启后可能无法恢复：${error.message}`);
-    }
-}
-
-function restoreDownloadTasks() {
-    try {
-        const raw = localStorage.getItem(DOWNLOAD_TASK_STORAGE_KEY);
-        if (!raw) return;
-        const saved = JSON.parse(raw);
-        if (saved.version !== 1 || !Array.isArray(saved.tasks) ||
-            saved.tasks.some(task => !task || typeof task.uid !== 'string' ||
-                !/^[a-zA-Z0-9_-]+$/.test(task.uid) || typeof task.title !== 'string' ||
-                typeof task.bvid !== 'string')) {
-            throw new Error('保存的下载任务格式无效');
-        }
-        for (const task of saved.tasks) {
-            if (pausedTasks.has(task.uid)) continue;
-            task.resume = true;
-            task.cancelled = false;
-            task.pauseRequested = false;
-            task.finishing = false;
-            task.downloading = false;
-            pausedTasks.set(task.uid, task);
-            displayTasks(task);
-            document.getElementById(`status-${task.uid}`).textContent = '已恢复，等待继续';
-        }
-        $taskCount.innerText = pausedTasks.size;
-    } catch (error) {
-        console.error('恢复下载任务失败:', error);
-        model.showErrorMessage(`恢复下载任务失败：${error.message}`);
-    }
-}
-
-function retryFailedTask(uid) {
-    const task = failedTasks.get(uid);
-    if (!task) return;
-    failedTasks.delete(uid);
-    task.resume = true;
-    task.cancelled = false;
-    task.needFetchCid = !task.cid;
-    const progressEl = document.getElementById(`progress-${uid}`);
-    const percentEl = document.getElementById(`percent-${uid}`);
-    const statusEl = document.getElementById(`status-${uid}`);
-    if (progressEl) progressEl.style.background = '';
-    if (percentEl) {
-        percentEl.style.color = '';
-        percentEl.textContent = '0%';
-    }
-    if (statusEl) {
-        statusEl.textContent = '等待重试';
-        statusEl.style.color = '';
-    }
-    taskQuene.push(task);
-    taskManager();
-}
-
-async function deleteFailedTask(uid) {
-    const task = failedTasks.get(uid);
-    if (!task) return;
-    failedTasks.delete(uid);
-    removeTaskUi(uid);
-    saveDownloadTasks();
-    await window.electronAPI.invoke('cleanupFailedDownload', {
-        uid: task.uid,
-        title: task.title,
-        folderNames: task.folderNames || []
-    });
-}
-
 let contextMenuUid = null;
 const hideTaskContextMenu = () => {
     $taskContextMenu.style.display = 'none';
@@ -664,7 +602,8 @@ $pauseMenuItem.addEventListener('click', () => {
     const uid = contextMenuUid;
     hideTaskContextMenu();
     if (!uid) return;
-    if (pausedTasks.has(uid)) resumeTask(uid);
+    const task = taskViewMap.get(uid);
+    if (task?.status === 'paused') resumeTask(uid);
     else pauseTask(uid);
 });
 
@@ -672,7 +611,8 @@ $cancelMenuItem.addEventListener('click', () => {
     const uid = contextMenuUid;
     hideTaskContextMenu();
     if (!uid) return;
-    if (failedTasks.has(uid)) deleteFailedTask(uid);
+    const task = taskViewMap.get(uid);
+    if (task?.status === 'failed') deleteFailedTask(uid);
     else cancelTask(uid);
 });
 
@@ -683,24 +623,23 @@ document.addEventListener('contextmenu', async (event) => {
         return;
     }
     const uid = taskEl.id.slice('task-'.length);
-    const failedTask = failedTasks.get(uid);
-    const pausedTask = pausedTasks.get(uid);
-    const task = failedTask || pausedTask || taskQuene.find(item => item.uid === uid);
-    if (!task || task.cancelled || task.pauseRequested) {
+    const task = taskViewMap.get(uid);
+    if (!task || task.cancelled || task.pauseRequested || task.status === 'cancelling' || task.status === 'pausing') {
         hideTaskContextMenu();
         return;
     }
     event.preventDefault();
     const { clientX, clientY } = event;
-    $pauseMenuItem.style.display = failedTask || task.finishing ? 'none' : 'block';
-    $pauseMenuItem.textContent = pausedTask ? '恢复下载' : '暂停下载';
-    if (failedTask) {
+    const isFailed = task.status === 'failed';
+    const isPaused = task.status === 'paused';
+    $pauseMenuItem.style.display = isFailed || task.finishing ? 'none' : 'block';
+    $pauseMenuItem.textContent = isPaused ? '恢复下载' : '暂停下载';
+    if (isFailed) {
         $retryMenuItem.style.display = 'block';
         $cancelMenuItem.textContent = '删除';
     } else {
         $retryMenuItem.style.display = 'none';
-        const isCurrent = globalTaskLock && taskQuene[0] === task;
-        $cancelMenuItem.textContent = isCurrent ? '取消下载' : '取消任务';
+        $cancelMenuItem.textContent = task.isActive ? '取消下载' : '取消任务';
     }
     contextMenuUid = uid;
     $taskContextMenu.style.display = 'block';
@@ -715,156 +654,30 @@ window.addEventListener('resize', hideTaskContextMenu);
 
 // 右键菜单逻辑结束
 
-async function taskManager() {
-    $taskCount.innerText = taskQuene.length + pausedTasks.size;
-    saveDownloadTasks();
-    if (globalTaskLock || taskQuene.length < 1) return;
-    globalTaskLock = true;
-    const currentTask = taskQuene[0];
-    let completed = false;
+const LEGACY_DOWNLOAD_TASK_STORAGE_KEY = 'bilibili-download-tasks-v1';
 
+async function initDownloadTaskView() {
     try {
-        if (!currentTask.cid || currentTask.needFetchCid) {
-            const statusEl = document.getElementById(`status-${currentTask.uid}`);
-            if (statusEl) {
-                statusEl.textContent = '获取CID中';
-                statusEl.style.color = 'var(--brand)';
+        const legacyRaw = typeof localStorage !== 'undefined'
+            ? localStorage.getItem(LEGACY_DOWNLOAD_TASK_STORAGE_KEY)
+            : null;
+        if (legacyRaw) {
+            const migrated = await window.electronAPI.invoke('download:migrateLegacy', legacyRaw);
+            if (migrated?.snapshot) {
+                syncTasksSnapshot(migrated.snapshot);
             }
-
-            const interrupted = new Promise(resolve => {
-                preparationInterrupts.set(currentTask.uid, () => resolve(null));
-            });
-            const videoInfo = await Promise.race([
-                window.electronAPI.invoke('getVideoInfo', currentTask.bvid),
-                interrupted
-            ]);
-            preparationInterrupts.delete(currentTask.uid);
-            if (currentTask.cancelled) {
-                finishCancelledTask(currentTask);
-                return;
+            if (migrated?.success && typeof localStorage.removeItem === 'function') {
+                localStorage.removeItem(LEGACY_DOWNLOAD_TASK_STORAGE_KEY);
             }
-            if (currentTask.pauseRequested) {
-                finishPausedTask(currentTask);
-                return;
-            }
-            if (!videoInfo?.success || !videoInfo.data?.cid) {
-                throw new Error(`获取CID失败：${videoInfo?.message || '未知错误'}`);
-            }
-
-            currentTask.cid = videoInfo.data.cid;
-            if (!currentTask.duration && videoInfo.data.duration) {
-                currentTask.duration = Number(videoInfo.data.duration) || 0;
-            }
-            currentTask.needFetchCid = false;
-        }
-
-        const statusEl = document.getElementById(`status-${currentTask.uid}`);
-        if (statusEl) {
-            statusEl.textContent = '准备下载中';
-            statusEl.style.color = 'var(--brand)';
-        }
-        currentTask.downloading = true;
-        const result = await window.electronAPI.invoke('downloadTarget', currentTask);
-        currentTask.downloading = false;
-        if (result.paused && !currentTask.cancelled) {
-            finishPausedTask(currentTask);
             return;
         }
-        currentTask.pauseRequested = false;
-        if (!result.success && (result.cancelled || currentTask.cancelled)) {
-            finishCancelledTask(currentTask);
-            return;
+        const snapshot = await window.electronAPI.invoke('download:list');
+        if (snapshot) {
+            syncTasksSnapshot(snapshot);
         }
-        if (!result.success) throw new Error(result.message || '未知错误');
-        currentTask.finishing = true;
-        if (currentTask.subtitleLanguage) {
-            try {
-                const playerConfig = await window.electronAPI.invoke('getPlayerConfig', currentTask.bvid, currentTask.cid);
-                if (!playerConfig?.success) {
-                    model.showErrorMessage(`获取 ${currentTask.title} 的字幕信息失败：${playerConfig?.message || '未知错误'}`);
-                } else {
-                    const subtitles = playerConfig.data?.data?.subtitle?.subtitles || [];
-                    const subtitle = subtitles.find(item =>
-                        String(item.lan || item.id || '') === currentTask.subtitleLanguage
-                    );
-                    if (subtitle?.subtitle_url) {
-                        const subtitleResult = await window.electronAPI.invoke('downloadSubtitle', {
-                            subtitleUrl: subtitle.subtitle_url,
-                            language: subtitle.lan || currentTask.subtitleLanguage,
-                            title: currentTask.title,
-                            folderNames: currentTask.folderNames || []
-                        });
-                        if (subtitleResult?.success) {
-                            model.showSuccessMessage(`字幕下载完成`);
-                        } else {
-                            model.showErrorMessage(`字幕下载失败：${currentTask.title}，${subtitleResult?.message || '未知错误'}`);
-                        }
-                    } else if (subtitle) {
-                        model.showErrorMessage(`字幕下载失败：${currentTask.title}，字幕地址缺失`);
-                    }
-                }
-            } catch (error) {
-                model.showErrorMessage(`字幕下载失败：${currentTask.title}，${error.message || '未知错误'}`);
-            }
-        }
-        // 下载成功
-        for (const [label, download] of [
-            ['弹幕', () => downloadDanmu(currentTask.cid, currentTask.title, currentTask.duration, currentTask.danmu, currentTask.uid, currentTask.folderNames)],
-            ['封面', () => downloadCover(currentTask.cover, currentTask.coverUrl, currentTask.title, currentTask.uid, currentTask.folderNames)]
-        ]) {
-            try {
-                await download();
-            } catch (error) {
-                console.error(`${label}下载失败:`, error);
-                model.showErrorMessage(`${label}下载失败：${currentTask.title}，${error.message}`);
-            }
-        }
-        completed = true;
-        removeTaskUi(currentTask.uid);
     } catch (error) {
-        if (currentTask.cancelled) {
-            finishCancelledTask(currentTask);
-            return;
-        }
-        console.error(`下载 ${currentTask.title} 失败:`, error);
-        model.showErrorMessage(`下载 ${currentTask.title} 失败：${error.message}`);
-        const failedUid = currentTask.uid;
-        const statusEl = document.getElementById(`status-${failedUid}`);
-        const speedEl = document.getElementById(`speed-${failedUid}`);
-        const progressEl = document.getElementById(`progress-${failedUid}`);
-        const etaEl = document.getElementById(`eta-${failedUid}`);
-        const percentEl = document.getElementById(`percent-${failedUid}`);
-        
-        if (statusEl) {
-            statusEl.textContent = "下载失败";
-            statusEl.style.color = "var(--err)";
-        }
-        if (speedEl) speedEl.textContent = "0.00";
-        if (progressEl) progressEl.style.background = "var(--err)";
-        if (etaEl) etaEl.textContent = "--:--";
-        if (percentEl) {
-            percentEl.textContent = "失败";
-            percentEl.style.color = "var(--err)";
-        }
-        markTaskFailed(currentTask);
-    } finally {
-        preparationInterrupts.delete(currentTask.uid);
-        currentTask.downloading = false;
-        currentTask.pauseRequested = false;
-        currentTask.finishing = false;
-        taskQuene = taskQuene.filter(task => task !== currentTask);
-        globalTaskLock = false;
-        taskManager();
-        if (completed) {
-            try {
-                await window.electronAPI.invoke('completeDownload', currentTask);
-            } catch (error) {
-                console.error('清理已完成任务失败:', error);
-                model.showErrorMessage(`清理已完成任务失败：${error.message}`);
-            }
-        }
+        console.error('初始化下载任务列表失败:', error);
     }
 }
 
-window.addEventListener('beforeunload', saveDownloadTasks);
-restoreDownloadTasks();
+initDownloadTaskView();
